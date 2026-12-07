@@ -65,6 +65,11 @@ st.markdown(
             font-weight: 800;
             color: #1F2937;
         }
+        .kpi-sub {
+            font-size: 0.78rem;
+            color: #6B7280;
+            margin-top: 4px;
+        }
         .kpi-orange .kpi-value { color: #EE4D2D; }
         .kpi-profit { background-color: #DCFCE7; border: 2px solid #22C55E; }
         .kpi-profit .kpi-label { color: #166534; }
@@ -84,8 +89,8 @@ st.markdown(
         .badge-red { background-color: #DC2626; color: #FFFFFF; }
     </style>
     <div class="shopee-banner">
-        <h1>Kalkulator Profit Shopee Pro (Auto Iklan & Variasi)</h1>
-        <p>Upload Laporan Pesanan + Laporan Iklan Shopee sekaligus — ribuan produk langsung terhitung otomatis tanpa ketik manual.</p>
+        <h1>Kalkulator Profit Shopee Pro (Auto Iklan, Retur & Variasi)</h1>
+        <p>Upload Laporan Pesanan + Iklan + Retur Shopee sekaligus — ribuan produk langsung terhitung otomatis tanpa ketik manual.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -203,6 +208,41 @@ def baca_laporan_iklan(uploaded_ads):
     return df_ads
 
 
+def baca_laporan_retur(uploaded_retur):
+    """Membaca file export Pengembalian/Retur Shopee (.xlsx/.csv) dan mendeteksi baris header otomatis."""
+    if uploaded_retur.name.lower().endswith(".csv"):
+        raw = uploaded_retur.getvalue()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("latin1")
+        lines = text.splitlines()
+        header_idx = 0
+        for i, line in enumerate(lines[:20]):
+            low = line.lower()
+            if "nama produk" in low or "product name" in low or "no. pesanan" in low or "order id" in low:
+                header_idx = i
+                break
+        header_line = lines[header_idx] if lines else ""
+        sep = ";" if header_line.count(";") > header_line.count(",") else ","
+        df_ret = pd.read_csv(
+            io.StringIO("\n".join(lines[header_idx:])), sep=sep, dtype=str
+        )
+    else:
+        raw_df = pd.read_excel(uploaded_retur, header=None, dtype=str)
+        header_idx = 0
+        for i in range(min(20, len(raw_df))):
+            row_txt = " ".join(raw_df.iloc[i].fillna("").astype(str).tolist()).lower()
+            if "nama produk" in row_txt or "product name" in row_txt or "no. pesanan" in row_txt or "order id" in row_txt:
+                header_idx = i
+                break
+        df_ret = raw_df.iloc[header_idx + 1 :].copy().reset_index(drop=True)
+        df_ret.columns = [str(c).strip() for c in raw_df.iloc[header_idx].tolist()]
+
+    df_ret.columns = [str(c).strip() for c in df_ret.columns]
+    return df_ret
+
+
 def warna_profit(col):
     styles = []
     for v in col:
@@ -252,6 +292,13 @@ with st.sidebar:
         step=0.1,
         help="Pajak marketplace yang dipotong Shopee (default 0,5% PPh 22 dari omzet). Ubah ke 0 jika tidak terkena potongan.",
     )
+    biaya_retur_default = st.number_input(
+        "Biaya Retur per Paket / Pesanan (Rp)",
+        min_value=0,
+        value=10000,
+        step=500,
+        help="Rata-rata biaya ongkir retur + packing/lakban per paket retur. Dipakai otomatis saat upload Laporan Retur (jika file tidak punya kolom biaya retur).",
+    )
 
     st.divider()
     st.markdown(
@@ -268,6 +315,11 @@ with st.sidebar:
         value=True,
         help="Jika ada iklan berjalan tapi belum menghasilkan pesanan selesai, biayanya tetap dihitung ke Total Profit agar akurat.",
     )
+    masukkan_retur_tanpa_penjualan = st.checkbox(
+        "Potong biaya retur produk 0 penjualan dari Total Profit",
+        value=True,
+        help="Jika ada produk diretur tapi tidak ada pesanan selesai di periode ini, biaya returnya tetap mengurangi Total Profit.",
+    )
 
     st.divider()
     st.markdown(
@@ -281,19 +333,25 @@ with st.sidebar:
         "Upload Master HPP (.xlsx atau .csv)", type=["xlsx", "csv"]
     )
 
-# --- AREA UPLOAD 2 FILE UTAMA ---
-u1, u2 = st.columns(2)
+# --- AREA UPLOAD 3 FILE UTAMA ---
+u1, u2, u3 = st.columns(3)
 with u1:
     uploaded_file = st.file_uploader(
-        "1. Upload Laporan Pesanan Shopee (Order.completed....xlsx)",
+        "1. Laporan Pesanan Selesai (Wajib)",
         type=["xlsx", "csv"],
-        help="Menu Shopee Seller Centre -> Pesanan Saya -> Selesai -> Export",
+        help="Shopee Seller Centre -> Pesanan Saya -> Selesai -> Export",
     )
 with u2:
     uploaded_ads = st.file_uploader(
-        "2. Upload Laporan Iklan Shopee (.csv / .xlsx) — Otomatis isi iklan!",
+        "2. Laporan Iklan Shopee (Opsional)",
         type=["csv", "xlsx"],
-        help="Menu Shopee Seller Centre -> Iklan Shopee -> Pilih Tanggal Sama -> Ekspor Data",
+        help="Shopee Seller Centre -> Iklan Shopee -> Tanggal Sama -> Ekspor Data",
+    )
+with u3:
+    uploaded_retur = st.file_uploader(
+        "3. Laporan Retur / Pengembalian (Opsional)",
+        type=["xlsx", "csv"],
+        help="Shopee Seller Centre -> Pesanan Saya -> Pengembalian/Pembatalan -> Pengembalian Barang/Dana -> Export",
     )
 
 if uploaded_file:
@@ -431,6 +489,8 @@ if uploaded_file:
 
     ringkas["HPP / Pcs (Rp)"] = 0.0
     ringkas["Iklan (%)"] = 0.0
+    ringkas["Retur (Pcs)"] = 0.0
+    ringkas["Biaya Retur (Rp)"] = 0.0
 
     # --- MUAT MASTER HPP (JIKA DI-UPLOAD) ---
     if file_hpp is not None:
@@ -525,7 +585,6 @@ if uploaded_file:
                 ads_clean["_norm"] = ads_clean["_nama_asli"].map(norm_text)
                 ads_clean["_biaya"] = parse_rupiah(ads_clean[kol_ads_biaya])
 
-                # Buang baris kosong atau baris 'Total' ringkasan dari Shopee
                 ads_clean = ads_clean[
                     (ads_clean["_norm"] != "")
                     & (~ads_clean["_norm"].isin(["total", "ringkasan", "keseluruhan", "jumlah", "-", "nan"]))
@@ -538,7 +597,6 @@ if uploaded_file:
                 )
                 ads_map = dict(zip(ads_grouped["_norm"], ads_grouped["Biaya_Rp"]))
 
-                # Cocokkan ke setiap produk di Laporan Pesanan
                 ringkas["_pnorm"] = ringkas["Nama Produk"].map(norm_text)
                 omzet_per_produk = ringkas.groupby("_pnorm")["Omzet (Rp)"].transform("sum")
 
@@ -550,14 +608,12 @@ if uploaded_file:
                         produk_biaya_map[pnorm] = ads_map[pnorm]
                         matched_keys.add(pnorm)
                     else:
-                        # Cek kecocokan awalan nama (kalau Shopee memotong ujung nama iklan)
                         for akey, abiy in ads_map.items():
                             if akey not in matched_keys and len(akey) >= 15 and len(pnorm) >= 15:
                                 if akey.startswith(pnorm[:25]) or pnorm.startswith(akey[:25]):
                                     produk_biaya_map[pnorm] = produk_biaya_map.get(pnorm, 0.0) + abiy
                                     matched_keys.add(akey)
 
-                # Hitung % Iklan otomatis tiap baris (biaya iklan produk dibagi proporsional ke variasi)
                 biaya_iklan_per_produk = ringkas["_pnorm"].map(produk_biaya_map).fillna(0.0)
                 persen_iklan_auto = []
                 for idx in range(len(ringkas)):
@@ -572,7 +628,6 @@ if uploaded_file:
                 ringkas.drop(columns=["_pnorm"], inplace=True)
                 iklan_otomatis_aktif = True
 
-                # Deteksi iklan yang tidak cocok / 0 penjualan selesai (boncos)
                 df_iklan_boncos = ads_grouped[~ads_grouped["_norm"].isin(matched_keys)][
                     ["Nama_Iklan", "Biaya_Rp"]
                 ].rename(columns={"Nama_Iklan": "Nama Iklan (0 Penjualan / Nama Beda)", "Biaya_Rp": "Biaya Iklan (Rp)"})
@@ -585,26 +640,294 @@ if uploaded_file:
         except Exception as e:
             st.error(f"Gagal membaca file Iklan Shopee: {e}")
 
-    # --- TABEL 1: EDIT HPP & IKLAN ---
+    # --- BACA & COCOKKAN LAPORAN RETUR / PENGEMBALIAN SHOPEE OTOMATIS ---
+    total_retur_tanpa_penjualan = 0.0
+    df_retur_tanpa_penjualan = pd.DataFrame()
+    retur_otomatis_aktif = False
+
+    if uploaded_retur is not None:
+        try:
+            df_ret = baca_laporan_retur(uploaded_retur)
+            ret_cols = list(df_ret.columns)
+
+            def_ret_order = cari_kolom(
+                ret_cols, ["No. Pesanan", "No. Pengembalian", "Order ID", "Return SN"]
+            )
+            def_ret_produk = cari_kolom(ret_cols, ["Nama Produk", "Product Name"])
+            def_ret_variasi = cari_kolom(ret_cols, ["Nama Variasi", "Variation Name", "Variasi"])
+            def_ret_qty = cari_kolom(
+                ret_cols,
+                [
+                    "Jumlah Produk Dikembalikan",
+                    "Jumlah Dikembalikan",
+                    "Return Quantity",
+                    "Jumlah",
+                    "Quantity",
+                    "Qty",
+                ],
+            )
+            def_ret_biaya = cari_kolom(
+                ret_cols,
+                [
+                    "Biaya Pengiriman Pengembalian",
+                    "Biaya Ongkir Pengembalian",
+                    "Biaya Pengembalian",
+                    "Biaya Retur",
+                    "Return Shipping Fee",
+                ],
+            )
+
+            if not def_ret_produk:
+                st.error(
+                    "Kolom 'Nama Produk' tidak ditemukan di file Retur Shopee. "
+                    "Pastikan export dari menu: Pesanan Saya -> Pengembalian/Pembatalan -> Pengembalian Barang/Dana."
+                )
+                st.write("Kolom yang terbaca di file retur:", ret_cols)
+            else:
+                with st.expander("Sesuaikan Kolom File Retur Shopee (Opsional)"):
+                    r1, r2 = st.columns(2)
+                    kol_ret_order = (
+                        r1.selectbox(
+                            "Kolom No. Pesanan / Pengembalian:",
+                            ret_cols,
+                            index=ret_cols.index(def_ret_order),
+                        )
+                        if def_ret_order
+                        else None
+                    )
+                    kol_ret_produk = r2.selectbox(
+                        "Kolom Nama Produk (Retur):",
+                        ret_cols,
+                        index=ret_cols.index(def_ret_produk),
+                    )
+                    kol_ret_variasi = (
+                        r1.selectbox(
+                            "Kolom Nama Variasi (Retur):",
+                            ret_cols,
+                            index=ret_cols.index(def_ret_variasi),
+                        )
+                        if def_ret_variasi
+                        else None
+                    )
+                    kol_ret_qty = (
+                        r2.selectbox(
+                            "Kolom Jumlah Retur (Qty):",
+                            ret_cols,
+                            index=ret_cols.index(def_ret_qty),
+                        )
+                        if def_ret_qty
+                        else None
+                    )
+                    opsi_biaya_ret = ["Pakai Tarif Sidebar (Biaya Retur per Paket)"]
+                    if def_ret_biaya:
+                        opsi_biaya_ret.insert(0, f"Pakai Kolom File ({def_ret_biaya})")
+                    mode_biaya_ret = st.radio(
+                        "Sumber nominal Biaya Retur:", opsi_biaya_ret, horizontal=True
+                    )
+
+                ret_clean = df_ret.copy()
+                ret_clean["_nama_asli"] = (
+                    ret_clean[kol_ret_produk].fillna("").astype(str).str.strip()
+                )
+                ret_clean["_pnorm"] = ret_clean["_nama_asli"].map(norm_text)
+                ret_clean = ret_clean[
+                    (ret_clean["_pnorm"] != "")
+                    & (~ret_clean["_pnorm"].isin(["total", "jumlah", "-", "nan"]))
+                ].copy()
+
+                if kol_ret_variasi:
+                    ret_clean["_var_asli"] = (
+                        ret_clean[kol_ret_variasi]
+                        .fillna("-")
+                        .astype(str)
+                        .str.strip()
+                        .replace({"": "-", "nan": "-", "None": "-"})
+                    )
+                    ret_clean["_vnorm"] = ret_clean["_var_asli"].map(norm_text)
+                else:
+                    ret_clean["_var_asli"] = "-"
+                    ret_clean["_vnorm"] = "-"
+
+                if kol_ret_qty:
+                    ret_clean["_qty_ret"] = parse_rupiah(ret_clean[kol_ret_qty])
+                    ret_clean.loc[ret_clean["_qty_ret"] <= 0, "_qty_ret"] = 1.0
+                else:
+                    ret_clean["_qty_ret"] = 1.0
+
+                pakai_kolom_file = (
+                    def_ret_biaya is not None
+                    and mode_biaya_ret.startswith("Pakai Kolom File")
+                )
+                if pakai_kolom_file:
+                    biaya_file = parse_rupiah(ret_clean[def_ret_biaya]).abs()
+                    if biaya_file.sum() > 0:
+                        ret_clean["_biaya_ret"] = biaya_file
+                    else:
+                        pakai_kolom_file = False
+
+                if not pakai_kolom_file:
+                    if kol_ret_order:
+                        ret_clean["_order_ret"] = (
+                            ret_clean[kol_ret_order].fillna("").astype(str).str.strip()
+                        )
+                        baris_per_ret = ret_clean.groupby("_order_ret")[
+                            "_order_ret"
+                        ].transform("count")
+                        ret_clean["_biaya_ret"] = biaya_retur_default / baris_per_ret
+                    else:
+                        ret_clean["_biaya_ret"] = ret_clean["_qty_ret"] * biaya_retur_default
+
+                # Cocokkan retur ke tabel ringkas
+                ringkas["_pnorm"] = ringkas["Nama Produk"].map(norm_text)
+                if pakai_variasi:
+                    ringkas["_vnorm"] = ringkas["Variasi"].map(norm_text)
+
+                qty_retur_hasil = [0.0] * len(ringkas)
+                biaya_retur_hasil = [0.0] * len(ringkas)
+                unmatched_rows = []
+
+                if pakai_variasi and kol_ret_variasi:
+                    ret_grouped = ret_clean.groupby(["_pnorm", "_vnorm"], as_index=False).agg(
+                        Nama_Produk=("_nama_asli", "first"),
+                        Variasi=("_var_asli", "first"),
+                        Retur_Pcs=("_qty_ret", "sum"),
+                        Biaya_Retur=("_biaya_ret", "sum"),
+                    )
+                    idx_pv = {
+                        (ringkas.loc[i, "_pnorm"], ringkas.loc[i, "_vnorm"]): i
+                        for i in range(len(ringkas))
+                    }
+                    idx_p_map = {}
+                    for i in range(len(ringkas)):
+                        idx_p_map.setdefault(ringkas.loc[i, "_pnorm"], []).append(i)
+
+                    for _, rrow in ret_grouped.iterrows():
+                        key_pv = (rrow["_pnorm"], rrow["_vnorm"])
+                        if key_pv in idx_pv:
+                            i = idx_pv[key_pv]
+                            qty_retur_hasil[i] += rrow["Retur_Pcs"]
+                            biaya_retur_hasil[i] += rrow["Biaya_Retur"]
+                        elif rrow["_pnorm"] in idx_p_map:
+                            # Variasi beda nama tapi produk cocok -> bagi biaya proporsional ke omzet produk
+                            idxs = idx_p_map[rrow["_pnorm"]]
+                            tot_omz = sum(ringkas.loc[i, "Omzet (Rp)"] for i in idxs)
+                            qty_retur_hasil[idxs[0]] += rrow["Retur_Pcs"]
+                            for i in idxs:
+                                prop = (
+                                    (ringkas.loc[i, "Omzet (Rp)"] / tot_omz)
+                                    if tot_omz > 0
+                                    else (1.0 / len(idxs))
+                                )
+                                biaya_retur_hasil[i] += rrow["Biaya_Retur"] * prop
+                        else:
+                            unmatched_rows.append(
+                                {
+                                    "Nama Produk (0 Penjualan / Nama Beda)": rrow["Nama_Produk"],
+                                    "Variasi": rrow["Variasi"],
+                                    "Retur (Pcs)": rrow["Retur_Pcs"],
+                                    "Biaya Retur (Rp)": rrow["Biaya_Retur"],
+                                }
+                            )
+                else:
+                    ret_grouped = ret_clean.groupby("_pnorm", as_index=False).agg(
+                        Nama_Produk=("_nama_asli", "first"),
+                        Retur_Pcs=("_qty_ret", "sum"),
+                        Biaya_Retur=("_biaya_ret", "sum"),
+                    )
+                    idx_p_map = {}
+                    for i in range(len(ringkas)):
+                        idx_p_map.setdefault(ringkas.loc[i, "_pnorm"], []).append(i)
+
+                    for _, rrow in ret_grouped.iterrows():
+                        if rrow["_pnorm"] in idx_p_map:
+                            idxs = idx_p_map[rrow["_pnorm"]]
+                            tot_omz = sum(ringkas.loc[i, "Omzet (Rp)"] for i in idxs)
+                            qty_retur_hasil[idxs[0]] += rrow["Retur_Pcs"]
+                            for i in idxs:
+                                prop = (
+                                    (ringkas.loc[i, "Omzet (Rp)"] / tot_omz)
+                                    if tot_omz > 0
+                                    else (1.0 / len(idxs))
+                                )
+                                biaya_retur_hasil[i] += rrow["Biaya_Retur"] * prop
+                        else:
+                            unmatched_rows.append(
+                                {
+                                    "Nama Produk (0 Penjualan / Nama Beda)": rrow["Nama_Produk"],
+                                    "Retur (Pcs)": rrow["Retur_Pcs"],
+                                    "Biaya Retur (Rp)": rrow["Biaya_Retur"],
+                                }
+                            )
+
+                ringkas["Retur (Pcs)"] = qty_retur_hasil
+                ringkas["Biaya Retur (Rp)"] = [round(v, 0) for v in biaya_retur_hasil]
+                ringkas.drop(
+                    columns=[c for c in ["_pnorm", "_vnorm"] if c in ringkas.columns],
+                    inplace=True,
+                )
+                retur_otomatis_aktif = True
+
+                if unmatched_rows:
+                    df_retur_tanpa_penjualan = pd.DataFrame(unmatched_rows)
+                    total_retur_tanpa_penjualan = df_retur_tanpa_penjualan[
+                        "Biaya Retur (Rp)"
+                    ].sum()
+
+                jml_paket_retur = (
+                    ret_clean["_order_ret"].nunique()
+                    if "_order_ret" in ret_clean.columns
+                    else len(ret_clean)
+                )
+                st.success(
+                    f"Laporan Retur terbaca! {jml_paket_retur:,} paket retur "
+                    f"(Total biaya retur: Rp {ret_clean['_biaya_ret'].sum():,.0f})."
+                )
+        except Exception as e:
+            st.error(f"Gagal membaca file Retur Shopee: {e}")
+
+    # --- TABEL 1: EDIT HPP, IKLAN & RETUR ---
     st.markdown(
-        '<div class="section-title">1. Data HPP & Biaya Iklan (%) per Produk / Variasi</div>',
+        '<div class="section-title">1. Data HPP, Biaya Iklan (%) & Retur per Produk / Variasi</div>',
         unsafe_allow_html=True,
     )
+    info_auto = []
     if iklan_otomatis_aktif:
+        info_auto.append("**Iklan (%)**")
+    if retur_otomatis_aktif:
+        info_auto.append("**Retur (Pcs) & Biaya Retur (Rp)**")
+
+    if info_auto:
         st.info(
-            "Kolom **Iklan (%)** sudah terisi otomatis dari file Laporan Iklan Shopee! "
-            "Untuk mengisi HPP ribuan produk dengan cepat, klik **Download Template Master HPP (.xlsx)** di bawah, isi massal di Microsoft Excel (bisa drag/copy-paste), lalu upload ke menu Master HPP di sebelah kiri."
+            f"Kolom {' dan '.join(info_auto)} sudah terisi otomatis dari file yang di-upload! "
+            "Kamu tetap bisa mengedit angka secara manual langsung di tabel ini, atau download Template Master HPP (.xlsx) di bawah untuk isi HPP massal di Excel."
         )
     else:
         st.info(
-            "Tips cepat untuk ribuan produk: Upload **Laporan Iklan Shopee** di kotak #2 di atas biar iklan terisi otomatis, "
-            "dan klik **Download Template Master HPP (.xlsx)** di bawah untuk mengisi HPP massal di Excel."
+            "Tips cepat: Upload **Laporan Iklan (#2)** dan **Laporan Retur (#3)** di atas biar terisi otomatis, "
+            "atau ketik manual langsung di kolom HPP, Iklan (%), dan Biaya Retur (Rp) pada tabel di bawah."
         )
 
     kolom_edit = (
-        ["Nama Produk", "Variasi", "Terjual", "Omzet (Rp)", "HPP / Pcs (Rp)", "Iklan (%)"]
+        [
+            "Nama Produk",
+            "Variasi",
+            "Terjual",
+            "Omzet (Rp)",
+            "HPP / Pcs (Rp)",
+            "Iklan (%)",
+            "Retur (Pcs)",
+            "Biaya Retur (Rp)",
+        ]
         if pakai_variasi
-        else ["Nama Produk", "Terjual", "Omzet (Rp)", "HPP / Pcs (Rp)", "Iklan (%)"]
+        else [
+            "Nama Produk",
+            "Terjual",
+            "Omzet (Rp)",
+            "HPP / Pcs (Rp)",
+            "Iklan (%)",
+            "Retur (Pcs)",
+            "Biaya Retur (Rp)",
+        ]
     )
     kolom_terkunci = (
         ["Nama Produk", "Variasi", "Terjual", "Omzet (Rp)"]
@@ -614,7 +937,9 @@ if uploaded_file:
 
     editor_key = (
         f"editor_{uploaded_file.name}_{file_hpp.name if file_hpp else 'nohpp'}"
-        f"_{uploaded_ads.name if uploaded_ads else 'noads'}_{pakai_variasi}_{kali_seribu}"
+        f"_{uploaded_ads.name if uploaded_ads else 'noads'}"
+        f"_{uploaded_retur.name if uploaded_retur else 'noretur'}"
+        f"_{pakai_variasi}_{kali_seribu}_{biaya_retur_default}"
     )
     edited = st.data_editor(
         ringkas[kolom_edit],
@@ -628,6 +953,10 @@ if uploaded_file:
             ),
             "Iklan (%)": st.column_config.NumberColumn(
                 min_value=0.0, max_value=10000.0, step=0.5, format="%.2f%%"
+            ),
+            "Retur (Pcs)": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
+            "Biaya Retur (Rp)": st.column_config.NumberColumn(
+                min_value=0, step=1000, format="Rp %d"
             ),
         },
         use_container_width=True,
@@ -671,6 +1000,7 @@ if uploaded_file:
         - hasil["Total HPP (Rp)"]
         - hasil["Biaya Iklan (Rp)"]
         - hasil["Total Potongan Shopee (Rp)"]
+        - hasil["Biaya Retur (Rp)"]
     )
     hasil["Margin (%)"] = hasil.apply(
         lambda r: (r["Profit Bersih (Rp)"] / r["Omzet (Rp)"] * 100)
@@ -683,9 +1013,13 @@ if uploaded_file:
     total_omzet = hasil["Omzet (Rp)"].sum()
     total_hpp = hasil["Total HPP (Rp)"].sum()
     iklan_tambahan = total_iklan_boncos if masukkan_iklan_boncos else 0.0
+    retur_tambahan = (
+        total_retur_tanpa_penjualan if masukkan_retur_tanpa_penjualan else 0.0
+    )
     total_iklan = hasil["Biaya Iklan (Rp)"].sum() + iklan_tambahan
+    total_retur = hasil["Biaya Retur (Rp)"].sum() + retur_tambahan
     total_pot_shopee = hasil["Total Potongan Shopee (Rp)"].sum()
-    total_profit = hasil["Profit Bersih (Rp)"].sum() - iklan_tambahan
+    total_profit = hasil["Profit Bersih (Rp)"].sum() - iklan_tambahan - retur_tambahan
     total_margin = (total_profit / total_omzet * 100) if total_omzet > 0 else 0.0
 
     # --- RINGKASAN KPI ---
@@ -723,8 +1057,9 @@ if uploaded_file:
         st.markdown(
             f"""
             <div class="kpi-card">
-                <div class="kpi-label">Total HPP + Semua Iklan</div>
-                <div class="kpi-value">Rp {(total_hpp + total_iklan):,.0f}</div>
+                <div class="kpi-label">Total HPP + Iklan + Retur</div>
+                <div class="kpi-value">Rp {(total_hpp + total_iklan + total_retur):,.0f}</div>
+                <div class="kpi-sub">Termasuk Biaya Retur: Rp {total_retur:,.0f}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -756,6 +1091,21 @@ if uploaded_file:
                 hide_index=True,
             )
 
+    if not df_retur_tanpa_penjualan.empty:
+        with st.expander(
+            f"Ada {len(df_retur_tanpa_penjualan)} Produk Retur dengan 0 Penjualan Selesai / Nama Beda (Total: Rp {total_retur_tanpa_penjualan:,.0f}) — Klik untuk lihat"
+        ):
+            st.caption(
+                "Biaya retur ini otomatis ikut mengurangi Total Profit di atas (bisa dimatikan di menu sebelah kiri)."
+            )
+            st.dataframe(
+                df_retur_tanpa_penjualan.sort_values("Biaya Retur (Rp)", ascending=False).style.format(
+                    {"Retur (Pcs)": "{:,.0f}", "Biaya Retur (Rp)": "Rp {:,.0f}"}
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
     # --- TABEL 3: RINCIAN PROFIT ---
     st.markdown(
         '<div class="section-title">3. Rincian Keuntungan per Produk & Variasi</div>',
@@ -767,6 +1117,8 @@ if uploaded_file:
         "Total HPP (Rp)",
         "Iklan (%)",
         "Biaya Iklan (Rp)",
+        "Retur (Pcs)",
+        "Biaya Retur (Rp)",
         "Biaya Admin (Rp)",
         "Biaya GOX (Rp)",
         "Biaya Proses (Rp)",
@@ -785,6 +1137,8 @@ if uploaded_file:
                 "Total HPP (Rp)": "Rp {:,.0f}",
                 "Iklan (%)": "{:.2f}%",
                 "Biaya Iklan (Rp)": "Rp {:,.0f}",
+                "Retur (Pcs)": "{:,.0f}",
+                "Biaya Retur (Rp)": "Rp {:,.0f}",
                 "Biaya Admin (Rp)": "Rp {:,.0f}",
                 "Biaya GOX (Rp)": "Rp {:,.0f}",
                 "Biaya Proses (Rp)": "Rp {:,.0f}",
@@ -804,6 +1158,10 @@ if uploaded_file:
         hasil.to_excel(writer, index=False, sheet_name="Profit_Per_Variasi")
         if not df_iklan_boncos.empty:
             df_iklan_boncos.to_excel(writer, index=False, sheet_name="Iklan_0_Penjualan")
+        if not df_retur_tanpa_penjualan.empty:
+            df_retur_tanpa_penjualan.to_excel(
+                writer, index=False, sheet_name="Retur_0_Penjualan"
+            )
     st.download_button(
         "Download Laporan Profit Lengkap (.xlsx)",
         data=buffer.getvalue(),
