@@ -236,6 +236,22 @@ with st.sidebar:
         value=9.0,
         step=0.5,
     )
+    persen_affiliate = st.number_input(
+        "Biaya Affiliate Shopee (%)",
+        min_value=0.0,
+        max_value=100.0,
+        value=0.0,
+        step=0.5,
+        help="Komisi Shopee Affiliate (% dari omzet). Isi 0 jika tidak menggunakan affiliate.",
+    )
+    persen_pajak = st.number_input(
+        "Pajak Shopee / PPh 22 (%)",
+        min_value=0.0,
+        max_value=100.0,
+        value=0.5,
+        step=0.1,
+        help="Pajak marketplace yang dipotong Shopee (default 0,5% PPh 22 dari omzet). Ubah ke 0 jika tidak terkena potongan.",
+    )
 
     st.divider()
     st.markdown(
@@ -641,8 +657,14 @@ if uploaded_file:
     hasil["Biaya Iklan (Rp)"] = hasil["Omzet (Rp)"] * (hasil["Iklan (%)"] / 100.0)
     hasil["Biaya Admin (Rp)"] = hasil["Omzet (Rp)"] * (persen_admin / 100.0)
     hasil["Biaya GOX (Rp)"] = hasil["Omzet (Rp)"] * (persen_gox / 100.0)
+    hasil["Biaya Affiliate (Rp)"] = hasil["Omzet (Rp)"] * (persen_affiliate / 100.0)
+    hasil["Pajak Shopee (Rp)"] = hasil["Omzet (Rp)"] * (persen_pajak / 100.0)
     hasil["Total Potongan Shopee (Rp)"] = (
-        hasil["Biaya Admin (Rp)"] + hasil["Biaya GOX (Rp)"] + hasil["Biaya Proses (Rp)"]
+        hasil["Biaya Admin (Rp)"]
+        + hasil["Biaya GOX (Rp)"]
+        + hasil["Biaya Proses (Rp)"]
+        + hasil["Biaya Affiliate (Rp)"]
+        + hasil["Pajak Shopee (Rp)"]
     )
     hasil["Profit Bersih (Rp)"] = (
         hasil["Omzet (Rp)"]
@@ -691,7 +713,7 @@ if uploaded_file:
         st.markdown(
             f"""
             <div class="kpi-card">
-                <div class="kpi-label">Potongan Shopee (Admin+GOX+Proses)</div>
+                <div class="kpi-label">Potongan Shopee (Admin+GOX+Proses+Aff+Pajak)</div>
                 <div class="kpi-value">Rp {total_pot_shopee:,.0f}</div>
             </div>
             """,
@@ -748,6 +770,8 @@ if uploaded_file:
         "Biaya Admin (Rp)",
         "Biaya GOX (Rp)",
         "Biaya Proses (Rp)",
+        "Biaya Affiliate (Rp)",
+        "Pajak Shopee (Rp)",
         "Profit Bersih (Rp)",
         "Margin (%)",
     ]
@@ -764,6 +788,8 @@ if uploaded_file:
                 "Biaya Admin (Rp)": "Rp {:,.0f}",
                 "Biaya GOX (Rp)": "Rp {:,.0f}",
                 "Biaya Proses (Rp)": "Rp {:,.0f}",
+                "Biaya Affiliate (Rp)": "Rp {:,.0f}",
+                "Pajak Shopee (Rp)": "Rp {:,.0f}",
                 "Profit Bersih (Rp)": "Rp {:,.0f}",
                 "Margin (%)": "{:.1f}%",
             }
