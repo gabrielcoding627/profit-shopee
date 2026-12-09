@@ -52,7 +52,8 @@ st.markdown(
             border-radius: 12px;
             border: 1px solid #FFD2C7;
             background-color: #FFF6F4;
-            margin-bottom: 10px;
+            margin-bottom: 12px;
+            min-height: 112px;
         }
         .kpi-label {
             font-size: 0.85rem;
@@ -68,7 +69,7 @@ st.markdown(
         .kpi-sub {
             font-size: 0.78rem;
             color: #6B7280;
-            margin-top: 4px;
+            margin-top: 6px;
         }
         .kpi-orange .kpi-value { color: #EE4D2D; }
         .kpi-profit { background-color: #DCFCE7; border: 2px solid #22C55E; }
@@ -808,7 +809,6 @@ if uploaded_file:
                             qty_retur_hasil[i] += rrow["Retur_Pcs"]
                             biaya_retur_hasil[i] += rrow["Biaya_Retur"]
                         elif rrow["_pnorm"] in idx_p_map:
-                            # Variasi beda nama tapi produk cocok -> bagi biaya proporsional ke omzet produk
                             idxs = idx_p_map[rrow["_pnorm"]]
                             tot_omz = sum(ringkas.loc[i, "Omzet (Rp)"] for i in idxs)
                             qty_retur_hasil[idxs[0]] += rrow["Retur_Pcs"]
@@ -1016,13 +1016,24 @@ if uploaded_file:
     retur_tambahan = (
         total_retur_tanpa_penjualan if masukkan_retur_tanpa_penjualan else 0.0
     )
+    retur_pcs_tambahan = (
+        df_retur_tanpa_penjualan["Retur (Pcs)"].sum()
+        if (masukkan_retur_tanpa_penjualan and not df_retur_tanpa_penjualan.empty)
+        else 0.0
+    )
     total_iklan = hasil["Biaya Iklan (Rp)"].sum() + iklan_tambahan
     total_retur = hasil["Biaya Retur (Rp)"].sum() + retur_tambahan
+    total_retur_pcs = hasil["Retur (Pcs)"].sum() + retur_pcs_tambahan
     total_pot_shopee = hasil["Total Potongan Shopee (Rp)"].sum()
     total_profit = hasil["Profit Bersih (Rp)"].sum() - iklan_tambahan - retur_tambahan
     total_margin = (total_profit / total_omzet * 100) if total_omzet > 0 else 0.0
 
-    # --- RINGKASAN KPI ---
+    persen_hpp_tot = (total_hpp / total_omzet * 100) if total_omzet > 0 else 0.0
+    persen_iklan_tot = (total_iklan / total_omzet * 100) if total_omzet > 0 else 0.0
+    persen_retur_tot = (total_retur / total_omzet * 100) if total_omzet > 0 else 0.0
+    persen_pot_tot = (total_pot_shopee / total_omzet * 100) if total_omzet > 0 else 0.0
+
+    # --- RINGKASAN KPI (6 KOTAK TERPISAH: 2 BARIS x 3 KOLOM) ---
     st.markdown(
         f'<div class="section-title">2. Ringkasan Total ({total_pesanan:,} Pesanan Selesai)</div>',
         unsafe_allow_html=True,
@@ -1032,39 +1043,72 @@ if uploaded_file:
     badge_class = "badge-green" if total_profit >= 0 else "badge-red"
     status_label = "UNTUNG" if total_profit >= 0 else "RUGI / MINUS"
 
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
+    # Baris 1: Omzet, HPP, Biaya Iklan
+    r1c1, r1c2, r1c3 = st.columns(3)
+    with r1c1:
         st.markdown(
             f"""
             <div class="kpi-card kpi-orange">
                 <div class="kpi-label">Total Omzet</div>
                 <div class="kpi-value">Rp {total_omzet:,.0f}</div>
+                <div class="kpi-sub">{total_pesanan:,} pesanan selesai • {hasil['Terjual'].sum():,.0f} pcs</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-    with m2:
+    with r1c2:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Total HPP (Modal Produk)</div>
+                <div class="kpi-value">Rp {total_hpp:,.0f}</div>
+                <div class="kpi-sub">{persen_hpp_tot:.1f}% dari omzet</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with r1c3:
+        sub_iklan = (
+            f"{persen_iklan_tot:.1f}% dari omzet (termasuk iklan 0 penjualan Rp {iklan_tambahan:,.0f})"
+            if iklan_tambahan > 0
+            else f"{persen_iklan_tot:.1f}% dari omzet"
+        )
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Total Biaya Iklan</div>
+                <div class="kpi-value">Rp {total_iklan:,.0f}</div>
+                <div class="kpi-sub">{sub_iklan}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # Baris 2: Biaya Retur, Potongan Shopee, Profit Bersih
+    r2c1, r2c2, r2c3 = st.columns(3)
+    with r2c1:
+        st.markdown(
+            f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Total Biaya Retur</div>
+                <div class="kpi-value">Rp {total_retur:,.0f}</div>
+                <div class="kpi-sub">{total_retur_pcs:,.0f} pcs retur • {persen_retur_tot:.1f}% dari omzet</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with r2c2:
         st.markdown(
             f"""
             <div class="kpi-card">
                 <div class="kpi-label">Potongan Shopee (Admin+GOX+Proses+Aff+Pajak)</div>
                 <div class="kpi-value">Rp {total_pot_shopee:,.0f}</div>
+                <div class="kpi-sub">{persen_pot_tot:.1f}% dari omzet</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-    with m3:
-        st.markdown(
-            f"""
-            <div class="kpi-card">
-                <div class="kpi-label">Total HPP + Iklan + Retur</div>
-                <div class="kpi-value">Rp {(total_hpp + total_iklan + total_retur):,.0f}</div>
-                <div class="kpi-sub">Termasuk Biaya Retur: Rp {total_retur:,.0f}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with m4:
+    with r2c3:
         st.markdown(
             f"""
             <div class="kpi-card {profit_class}">
