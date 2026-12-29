@@ -123,7 +123,7 @@ st.markdown(
     </style>
     <div class="shopee-banner">
         <h1>Profit & Kalkulator Shopee Pro (All-in-One)</h1>
-        <p>Audit Laporan Profit Otomatis (Iklan, Proteksi ROAS, Affiliate, Retur) + Kalkulator Harga Jual & Untung dalam 1 halaman.</p>
+        <p>Upload Laporan Pesanan + Iklan + Retur + Affiliate + Proteksi ROAS sekaligus, plus Kalkulator Harga Jual dalam 1 web.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -230,6 +230,52 @@ def cari_kolom_komisi_affiliate(columns):
             or "affiliate" in cl
             or "commission" in cl
         ) and not any(x in cl for x in larangan):
+            return orig
+    return None
+
+
+def cari_kolom_kompensasi_roas(columns):
+    cols_lower = {str(c).strip().lower(): c for c in columns}
+    prioritas_exact = [
+        "jumlah kompensasi",
+        "nilai kompensasi",
+        "total kompensasi",
+        "kompensasi proteksi roas",
+        "kompensasi saldo iklan",
+        "saldo iklan gratis",
+        "saldo gratis",
+        "pengembalian saldo",
+        "jumlah pengembalian",
+        "nominal kompensasi",
+        "compensation amount",
+        "roas protection credit",
+        "free ads credit",
+        "credit amount",
+        "kompensasi",
+        "compensation",
+        "rebate",
+        "kredit iklan",
+    ]
+    for k in prioritas_exact:
+        if k in cols_lower:
+            return cols_lower[k]
+
+    larangan = [
+        "%", "persen", "target", "aktual", "actual", "pesanan", "order",
+        "klik", "click", "produk terjual", "dilihat", "impression",
+        "omzet", "penjualan", "gmv", "biaya iklan", "pengeluaran", "expense",
+    ]
+    for cl, orig in cols_lower.items():
+        if any(
+            k in cl
+            for k in ["kompensasi", "compensation", "saldo gratis", "kredit", "credit", "rebate", "pengembalian"]
+        ) and not any(x in cl for x in larangan):
+            return orig
+
+    for cl, orig in cols_lower.items():
+        if any(k in cl for k in ["perubahan saldo", "nominal", "amount", "pemasukan", "jumlah (rp)", "jumlah"]) and not any(
+            x in cl for x in larangan
+        ):
             return orig
     return None
 
@@ -364,6 +410,90 @@ def baca_laporan_affiliate(uploaded_aff):
     df_aff = chosen_df.iloc[chosen_header + 1 :].copy().reset_index(drop=True)
     df_aff.columns = [str(c).strip() for c in chosen_df.iloc[chosen_header].tolist()]
     return df_aff
+
+
+def baca_laporan_proteksi_roas(uploaded_roas):
+    """Membaca file export Proteksi ROAS / Kompensasi Saldo Iklan Shopee (.csv/.xlsx) dan otomatis melewati baris info toko."""
+    def is_header_roas(txt):
+        has_val = any(
+            k in txt
+            for k in [
+                "kompensasi",
+                "compensation",
+                "saldo gratis",
+                "free ads",
+                "kredit",
+                "credit",
+                "rebate",
+                "perubahan saldo",
+                "pengembalian",
+                "nominal",
+                "amount",
+                "jumlah",
+            ]
+        )
+        has_ctx = any(
+            k in txt
+            for k in [
+                "nama iklan",
+                "nama produk",
+                "product name",
+                "ad name",
+                "kode produk",
+                "id iklan",
+                "tanggal",
+                "waktu",
+                "date",
+                "time",
+                "status",
+                "transaksi",
+                "periode",
+                "urutan",
+            ]
+        )
+        return has_val and has_ctx
+
+    if uploaded_roas.name.lower().endswith(".csv"):
+        raw = uploaded_roas.getvalue()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("latin1")
+        lines = text.splitlines()
+        header_idx = 0
+        for i, line in enumerate(lines[:40]):
+            if is_header_roas(line.lower()):
+                header_idx = i
+                break
+        header_line = lines[header_idx] if lines else ""
+        sep = ";" if header_line.count(";") > header_line.count(",") else ","
+        df_r = pd.read_csv(
+            io.StringIO("\n".join(lines[header_idx:])), sep=sep, dtype=str
+        )
+        df_r.columns = [str(c).strip() for c in df_r.columns]
+        return df_r
+
+    excel_r = pd.ExcelFile(uploaded_roas)
+    chosen_df = None
+    chosen_header = 0
+    for sname in excel_r.sheet_names:
+        raw_df = pd.read_excel(excel_r, sheet_name=sname, header=None, dtype=str)
+        for i in range(min(40, len(raw_df))):
+            row_txt = " ".join(raw_df.iloc[i].fillna("").astype(str).tolist()).lower()
+            if is_header_roas(row_txt):
+                chosen_df = raw_df
+                chosen_header = i
+                break
+        if chosen_df is not None:
+            break
+
+    if chosen_df is None:
+        chosen_df = pd.read_excel(excel_r, sheet_name=0, header=None, dtype=str)
+        chosen_header = 0
+
+    df_r = chosen_df.iloc[chosen_header + 1 :].copy().reset_index(drop=True)
+    df_r.columns = [str(c).strip() for c in chosen_df.iloc[chosen_header].tolist()]
+    return df_r
 
 
 def warna_profit(col):
@@ -743,13 +873,6 @@ with st.sidebar:
         step=500,
         help="Rata-rata biaya ongkir retur + packing/lakban per paket retur.",
     )
-    kompensasi_proteksi_roas = st.number_input(
-        "Pengurangan / Kompensasi Proteksi ROAS (Rp)",
-        min_value=0,
-        value=0,
-        step=10000,
-        help="Total kompensasi saldo iklan gratis dari Proteksi ROAS GMV Max di periode ini. Otomatis MENGURANGI Total Biaya Iklan dan MENAMBAH Profit Bersih.",
-    )
 
     with st.expander("Pengaturan Kalkulator Harga (Tab 2 & 3)"):
         persen_iklan_calc = st.number_input(
@@ -834,14 +957,14 @@ with st.sidebar:
 # =========================================================
 tab_laporan, tab_calc_satuan, tab_calc_massal = st.tabs(
     [
-        "1. Laporan Profit Shopee (Auto 4 File)",
+        "1. Laporan Profit Shopee (Auto 5 File)",
         "2. Kalkulator Untung & Harga Jual (Satuan)",
         "3. Kalkulator Harga Jual Massal (Excel)",
     ]
 )
 
 # =========================================================
-# TAB 1: LAPORAN PROFIT SHOPEE (+ PENGURANGAN PROTEKSI ROAS)
+# TAB 1: LAPORAN PROFIT SHOPEE (AUTO 5 FILE TERMASUK PROTEKSI ROAS)
 # =========================================================
 with tab_laporan:
     u1, u2 = st.columns(2)
@@ -858,18 +981,24 @@ with tab_laporan:
             help="Shopee Seller Centre -> Iklan Shopee -> Tanggal Sama -> Ekspor Data",
         )
 
-    u3, u4 = st.columns(2)
+    u3, u4, u5 = st.columns(3)
     with u3:
         uploaded_retur = st.file_uploader(
             "3. Laporan Retur / Pengembalian (Opsional)",
             type=["xlsx", "csv"],
-            help="Shopee Seller Centre -> Pesanan Saya -> Pengembalian/Pembatalan -> Pengembalian Barang/Dana -> Export",
+            help="Pesanan Saya -> Pengembalian/Pembatalan -> Pengembalian Barang/Dana -> Export",
         )
     with u4:
         uploaded_aff = st.file_uploader(
-            "4. Laporan Affiliate / Penghasilan AMS (Opsional — Auto deteksi produk affiliate!)",
+            "4. Laporan Affiliate / AMS (Opsional)",
             type=["xlsx", "csv"],
-            help="Pakai 'Penghasilan Saya -> Sudah Dilepas -> Export' ATAU 'Affiliate Marketing Solution -> Laporan Konversi -> Export'",
+            help="Penghasilan Saya (Sudah Dilepas) ATAU Affiliate Marketing Solution -> Laporan Konversi",
+        )
+    with u5:
+        uploaded_roas = st.file_uploader(
+            "5. File Proteksi ROAS / Kompensasi (Opsional)",
+            type=["xlsx", "csv"],
+            help="Upload file export Proteksi ROAS / Riwayat Kompensasi Saldo Iklan Shopee — otomatis mengurangi Total Biaya Iklan & menambah Profit Bersih!",
         )
 
     if uploaded_file:
@@ -1006,6 +1135,7 @@ with tab_laporan:
 
                 ringkas["HPP / Pcs (Rp)"] = 0.0
                 ringkas["Iklan (%)"] = 0.0
+                ringkas["Proteksi ROAS (Rp)"] = 0.0
                 ringkas["Affiliate (%)"] = float(persen_affiliate)
                 ringkas["Retur (Pcs)"] = 0.0
                 ringkas["Biaya Retur (Rp)"] = 0.0
@@ -1174,6 +1304,195 @@ with tab_laporan:
                             )
                     except Exception as e:
                         st.error(f"Gagal membaca file Iklan Shopee: {e}")
+
+                # --- BACA & COCOKKAN FILE PROTEKSI ROAS (#5) ---
+                total_roas_tambahan = 0.0
+                df_roas_detail = pd.DataFrame()
+                roas_otomatis_aktif = False
+
+                if uploaded_roas is not None:
+                    try:
+                        df_roas_raw = baca_laporan_proteksi_roas(uploaded_roas)
+                        roas_cols = list(df_roas_raw.columns)
+
+                        def_roas_nom = cari_kolom_kompensasi_roas(roas_cols)
+                        def_roas_nama = cari_kolom(
+                            roas_cols,
+                            ["Nama Iklan", "Nama Produk", "Product Name", "Ad Name", "Judul Produk"],
+                        )
+                        def_roas_status = cari_kolom(
+                            roas_cols,
+                            ["Status", "Status Kompensasi", "Status Klaim", "Status Pengembalian"],
+                        )
+                        def_roas_tipe = cari_kolom(
+                            roas_cols,
+                            ["Jenis Transaksi", "Tipe Transaksi", "Deskripsi", "Keterangan", "Transaction Type", "Type"],
+                        )
+
+                        if not def_roas_nom:
+                            st.error(
+                                "Kolom nominal kompensasi Proteksi ROAS tidak ditemukan otomatis di file #5."
+                            )
+                            st.write("Kolom yang terbaca di file Proteksi ROAS:", roas_cols)
+                        else:
+                            with st.expander("Sesuaikan Kolom File Proteksi ROAS (Opsional)"):
+                                rc1, rc2 = st.columns(2)
+                                kol_roas_nom = rc1.selectbox(
+                                    "Kolom Nominal Kompensasi ROAS (Rp):",
+                                    roas_cols,
+                                    index=roas_cols.index(def_roas_nom),
+                                )
+                                opsi_nama_roas = ["(Tidak ada / Hitung total gabungan)"] + roas_cols
+                                idx_nama_roas = (
+                                    opsi_nama_roas.index(def_roas_nama)
+                                    if def_roas_nama in opsi_nama_roas
+                                    else 0
+                                )
+                                sel_roas_nama = rc2.selectbox(
+                                    "Kolom Nama Iklan / Produk (Opsional):",
+                                    opsi_nama_roas,
+                                    index=idx_nama_roas,
+                                )
+                                kol_roas_nama = None if sel_roas_nama.startswith("(Tidak ada") else sel_roas_nama
+
+                                opsi_status_roas = ["(Jangan filter status)"] + roas_cols
+                                idx_st_roas = (
+                                    opsi_status_roas.index(def_roas_status)
+                                    if def_roas_status in opsi_status_roas
+                                    else 0
+                                )
+                                sel_roas_status = rc1.selectbox(
+                                    "Kolom Status (Opsional):",
+                                    opsi_status_roas,
+                                    index=idx_st_roas,
+                                )
+                                kol_roas_status = None if sel_roas_status.startswith("(Jangan") else sel_roas_status
+
+                                opsi_tipe_roas = ["(Jangan filter jenis transaksi)"] + roas_cols
+                                idx_tp_roas = (
+                                    opsi_tipe_roas.index(def_roas_tipe)
+                                    if def_roas_tipe in opsi_tipe_roas
+                                    else 0
+                                )
+                                sel_roas_tipe = rc2.selectbox(
+                                    "Kolom Jenis/Deskripsi Transaksi (Opsional):",
+                                    opsi_tipe_roas,
+                                    index=idx_tp_roas,
+                                )
+                                kol_roas_tipe = None if sel_roas_tipe.startswith("(Jangan") else sel_roas_tipe
+
+                            roas_clean = df_roas_raw.copy()
+
+                            # Buang baris ringkasan 'Total' dari kolom pertama / kolom nama
+                            first_col = roas_cols[0]
+                            roas_clean = roas_clean[
+                                ~roas_clean[first_col]
+                                .fillna("")
+                                .astype(str)
+                                .map(norm_text)
+                                .isin(["total", "ringkasan", "keseluruhan", "jumlah"])
+                            ].copy()
+
+                            # Jika file berupa riwayat transaksi campuran, filter baris khusus Proteksi ROAS / Kompensasi
+                            if kol_roas_tipe:
+                                tp_low = roas_clean[kol_roas_tipe].fillna("").astype(str).str.lower()
+                                mask_roas_tp = tp_low.str.contains(
+                                    "proteksi|roas|kompensasi|compensation|rebate|gratis|pengembalian|klaim"
+                                )
+                                if mask_roas_tp.any():
+                                    roas_clean = roas_clean[mask_roas_tp].copy()
+
+                            # Filter buang status yang gagal / ditolak / tidak memenuhi syarat
+                            if kol_roas_status:
+                                st_low = roas_clean[kol_roas_status].fillna("").astype(str).str.lower()
+                                roas_clean = roas_clean[
+                                    ~st_low.str.contains(
+                                        "gagal|ditolak|batal|cancel|tidak memenuhi|ineligible|rejected|failed|kedaluwarsa|expired"
+                                    )
+                                ].copy()
+
+                            roas_clean["_roas_rp"] = parse_rupiah(roas_clean[kol_roas_nom]).abs()
+                            roas_clean = roas_clean[roas_clean["_roas_rp"] > 0].copy()
+
+                            if roas_clean.empty:
+                                st.warning(
+                                    "File Proteksi ROAS terbaca, tapi tidak ada nominal kompensasi (> Rp 0) yang valid. "
+                                    "Cek pilihan kolom di menu 'Sesuaikan Kolom File Proteksi ROAS' di atas."
+                                )
+                            else:
+                                total_roas_file = roas_clean["_roas_rp"].sum()
+                                roas_otomatis_aktif = True
+
+                                # Simpan detail rapi untuk ditampilkan di expander & export Excel
+                                detail_cols = [c for c in [kol_roas_nama, kol_roas_tipe, kol_roas_status] if c]
+                                df_roas_detail = roas_clean[detail_cols + ["_roas_rp"]].rename(
+                                    columns={"_roas_rp": "Kompensasi Proteksi ROAS (Rp)"}
+                                )
+
+                                if kol_roas_nama:
+                                    roas_clean["_nama_asli"] = (
+                                        roas_clean[kol_roas_nama].fillna("").astype(str).str.strip()
+                                    )
+                                    roas_clean["_norm"] = roas_clean["_nama_asli"].map(norm_text)
+                                    roas_clean_valid = roas_clean[
+                                        (roas_clean["_norm"] != "")
+                                        & (~roas_clean["_norm"].isin(["total", "ringkasan", "keseluruhan", "jumlah", "-", "nan"]))
+                                    ].copy()
+
+                                    roas_grouped = roas_clean_valid.groupby("_norm", as_index=False).agg(
+                                        Nama_Iklan=("_nama_asli", "first"),
+                                        Kompensasi_Rp=("_roas_rp", "sum"),
+                                    )
+                                    roas_map = dict(zip(roas_grouped["_norm"], roas_grouped["Kompensasi_Rp"]))
+
+                                    ringkas["_pnorm"] = ringkas["Nama Produk"].map(norm_text)
+                                    omzet_per_produk_r = ringkas.groupby("_pnorm")["Omzet (Rp)"].transform("sum")
+
+                                    matched_roas_keys = set()
+                                    prod_roas_map = {}
+
+                                    for pnorm in ringkas["_pnorm"].unique():
+                                        if pnorm in roas_map:
+                                            prod_roas_map[pnorm] = roas_map[pnorm]
+                                            matched_roas_keys.add(pnorm)
+                                        else:
+                                            for rkey, rval in roas_map.items():
+                                                if rkey not in matched_roas_keys and len(rkey) >= 15 and len(pnorm) >= 15:
+                                                    if rkey.startswith(pnorm[:25]) or pnorm.startswith(rkey[:25]):
+                                                        prod_roas_map[pnorm] = prod_roas_map.get(pnorm, 0.0) + rval
+                                                        matched_roas_keys.add(rkey)
+
+                                    roas_per_row = []
+                                    for i in range(len(ringkas)):
+                                        pnorm = ringkas.loc[i, "_pnorm"]
+                                        r_prod = prod_roas_map.get(pnorm, 0.0)
+                                        omz_tot = omzet_per_produk_r.iloc[i]
+                                        omz_row = ringkas.loc[i, "Omzet (Rp)"]
+                                        if r_prod > 0 and omz_tot > 0:
+                                            roas_per_row.append(round(r_prod * (omz_row / omz_tot), 0))
+                                        else:
+                                            roas_per_row.append(0.0)
+
+                                    ringkas["Proteksi ROAS (Rp)"] = roas_per_row
+                                    ringkas.drop(columns=["_pnorm"], inplace=True)
+
+                                    # Sisa kompensasi dari produk yang 0 penjualan / tidak ada di file selesai tetap dihitung di total!
+                                    roas_matched_sum = sum(roas_per_row)
+                                    total_roas_tambahan = max(0.0, total_roas_file - roas_matched_sum)
+
+                                    st.success(
+                                        f"File Proteksi ROAS terbaca! Total kompensasi: **Rp {total_roas_file:,.0f}** "
+                                        f"({len(matched_roas_keys)} produk cocok per baris, sisanya otomatis mengurangi Total Biaya Iklan)."
+                                    )
+                                else:
+                                    # File tidak punya nama produk -> langsung potong Total Biaya Iklan & tambah Total Profit
+                                    total_roas_tambahan = float(total_roas_file)
+                                    st.success(
+                                        f"File Proteksi ROAS terbaca! Total kompensasi: **Rp {total_roas_file:,.0f}** "
+                                        f"({len(roas_clean):,} baris) — otomatis mengurangi Total Biaya Iklan & menambah Profit Bersih."
+                                    )
+                    except Exception as e:
+                        st.error(f"Gagal membaca file Proteksi ROAS: {e}")
 
                 # --- BACA & COCOKKAN LAPORAN RETUR ---
                 total_retur_tanpa_penjualan = 0.0
@@ -1659,6 +1978,8 @@ with tab_laporan:
                 info_auto = []
                 if iklan_otomatis_aktif:
                     info_auto.append("**Iklan (%)**")
+                if roas_otomatis_aktif:
+                    info_auto.append("**Proteksi ROAS**")
                 if aff_otomatis_aktif:
                     info_auto.append("**Affiliate (%)**")
                 if retur_otomatis_aktif:
@@ -1666,12 +1987,12 @@ with tab_laporan:
 
                 if info_auto:
                     st.info(
-                        f"Kolom {', '.join(info_auto)} sudah terisi otomatis! "
+                        f"Data {', '.join(info_auto)} sudah terisi otomatis dari file yang di-upload! "
                         "Kamu tetap bisa edit manual di tabel ini."
                     )
                 else:
                     st.info(
-                        "Tips cepat: Upload **Laporan Iklan (#2)**, **Laporan Retur (#3)**, dan **Laporan Affiliate (#4)** di atas biar semua terisi otomatis."
+                        "Tips cepat: Upload **Laporan Iklan (#2)**, **Retur (#3)**, **Affiliate (#4)**, dan **Proteksi ROAS (#5)** di atas biar semua terisi otomatis."
                     )
 
                 kolom_edit = (
@@ -1709,6 +2030,7 @@ with tab_laporan:
                     f"_{uploaded_ads.name if uploaded_ads else 'noads'}"
                     f"_{uploaded_retur.name if uploaded_retur else 'noretur'}"
                     f"_{uploaded_aff.name if uploaded_aff else 'noaff'}"
+                    f"_{uploaded_roas.name if uploaded_roas else 'noroas'}"
                     f"_{pakai_variasi}_{kali_seribu}_{biaya_retur_default}_{persen_affiliate}"
                 )
                 edited = st.data_editor(
@@ -1751,9 +2073,10 @@ with tab_laporan:
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
 
-                # --- HITUNG PROFIT BERSIH (+ PENGURANGAN PROTEKSI ROAS) ---
+                # --- HITUNG PROFIT BERSIH (+ PENGURANGAN PROTEKSI ROAS DARI FILE) ---
                 hasil = edited.copy()
                 hasil["Biaya Proses (Rp)"] = ringkas["Biaya Proses (Rp)"].values
+                hasil["Proteksi ROAS (Rp)"] = ringkas["Proteksi ROAS (Rp)"].values
                 hasil["Total HPP (Rp)"] = hasil["Terjual"] * hasil["HPP / Pcs (Rp)"]
                 hasil["Biaya Iklan (Rp)"] = hasil["Omzet (Rp)"] * (hasil["Iklan (%)"] / 100.0)
                 hasil["Biaya Affiliate (Rp)"] = hasil["Omzet (Rp)"] * (hasil["Affiliate (%)"] / 100.0)
@@ -1770,6 +2093,7 @@ with tab_laporan:
                     hasil["Omzet (Rp)"]
                     - hasil["Total HPP (Rp)"]
                     - hasil["Biaya Iklan (Rp)"]
+                    + hasil["Proteksi ROAS (Rp)"]
                     - hasil["Biaya Affiliate (Rp)"]
                     - hasil["Total Potongan Shopee (Rp)"]
                     - hasil["Biaya Retur (Rp)"]
@@ -1796,8 +2120,8 @@ with tab_laporan:
                 )
 
                 total_iklan_kotor = hasil["Biaya Iklan (Rp)"].sum() + iklan_tambahan
-                pengurangan_roas = float(kompensasi_proteksi_roas)
-                total_iklan_bersih = total_iklan_kotor - pengurangan_roas
+                total_proteksi_roas = hasil["Proteksi ROAS (Rp)"].sum() + total_roas_tambahan
+                total_iklan_bersih = total_iklan_kotor - total_proteksi_roas
 
                 total_affiliate = hasil["Biaya Affiliate (Rp)"].sum() + aff_tambahan
                 total_retur = hasil["Biaya Retur (Rp)"].sum() + retur_tambahan
@@ -1808,7 +2132,7 @@ with tab_laporan:
                     - iklan_tambahan
                     - retur_tambahan
                     - aff_tambahan
-                    + pengurangan_roas
+                    + total_roas_tambahan
                 )
                 total_margin = (total_profit / total_omzet * 100) if total_omzet > 0 else 0.0
 
@@ -1824,10 +2148,10 @@ with tab_laporan:
                     unsafe_allow_html=True,
                 )
 
-                if pengurangan_roas > total_iklan_kotor and pengurangan_roas > 0:
+                if total_proteksi_roas > total_iklan_kotor and total_proteksi_roas > 0:
                     st.warning(
-                        f"Kompensasi Proteksi ROAS (Rp {pengurangan_roas:,.0f}) lebih besar dari total biaya iklan tercatat (Rp {total_iklan_kotor:,.0f}). "
-                        "Pastikan file Laporan Iklan (#2) sudah di-upload."
+                        f"Total Proteksi ROAS dari file (Rp {total_proteksi_roas:,.0f}) lebih besar dari biaya iklan tercatat (Rp {total_iklan_kotor:,.0f}). "
+                        "Pastikan file Laporan Iklan (#2) di periode yang sama sudah di-upload."
                     )
 
                 profit_class = "kpi-profit" if total_profit >= 0 else "kpi-loss"
@@ -1858,10 +2182,10 @@ with tab_laporan:
                         unsafe_allow_html=True,
                     )
                 with r1c3:
-                    if pengurangan_roas > 0:
+                    if total_proteksi_roas > 0:
                         sub_iklan = (
                             f"{persen_iklan_tot:.1f}% omzet • Kotor Rp {total_iklan_kotor:,.0f} "
-                            f"- Proteksi ROAS Rp {pengurangan_roas:,.0f}"
+                            f"- Proteksi ROAS Rp {total_proteksi_roas:,.0f}"
                         )
                     elif iklan_tambahan > 0:
                         sub_iklan = f"{persen_iklan_tot:.1f}% omzet (termasuk 0 jual Rp {iklan_tambahan:,.0f})"
@@ -1870,7 +2194,7 @@ with tab_laporan:
 
                     lbl_iklan = (
                         "Total Biaya Iklan (Bersih)"
-                        if pengurangan_roas > 0
+                        if total_proteksi_roas > 0
                         else "Total Biaya Iklan"
                     )
                     st.markdown(
@@ -1921,8 +2245,8 @@ with tab_laporan:
                     )
                 with r2c3:
                     sub_roas_prof = (
-                        f"<div class='kpi-sub'>Sudah ditambah Proteksi ROAS +Rp {pengurangan_roas:,.0f}</div>"
-                        if pengurangan_roas > 0
+                        f"<div class='kpi-sub'>Sudah ditambah Proteksi ROAS +Rp {total_proteksi_roas:,.0f}</div>"
+                        if total_proteksi_roas > 0
                         else ""
                     )
                     st.markdown(
@@ -1936,6 +2260,22 @@ with tab_laporan:
                         """,
                         unsafe_allow_html=True,
                     )
+
+                # --- EXPANDER DETAIL PROTEKSI ROAS ---
+                if not df_roas_detail.empty:
+                    with st.expander(
+                        f"Detail File Proteksi ROAS Terbaca ({len(df_roas_detail)} baris — Total Kompensasi: Rp {total_proteksi_roas:,.0f})"
+                    ):
+                        st.caption(
+                            "Total kompensasi ini otomatis mengurangi Total Biaya Iklan dan menambah Profit Bersih di atas."
+                        )
+                        st.dataframe(
+                            df_roas_detail.sort_values(
+                                "Kompensasi Proteksi ROAS (Rp)", ascending=False
+                            ).style.format({"Kompensasi Proteksi ROAS (Rp)": "Rp {:,.0f}"}),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
                 df_produk_aff = hasil[hasil["Biaya Affiliate (Rp)"] > 0].copy()
                 if not df_produk_aff.empty:
@@ -2010,12 +2350,17 @@ with tab_laporan:
                     '<div class="section-title">3. Rincian Keuntungan per Produk & Variasi</div>',
                     unsafe_allow_html=True,
                 )
+                ada_roas_baris = (hasil["Proteksi ROAS (Rp)"] > 0).any()
                 kolom_tampil = (["Nama Produk", "Variasi"] if pakai_variasi else ["Nama Produk"]) + [
                     "Terjual",
                     "Omzet (Rp)",
                     "Total HPP (Rp)",
                     "Iklan (%)",
                     "Biaya Iklan (Rp)",
+                ]
+                if ada_roas_baris:
+                    kolom_tampil.append("Proteksi ROAS (Rp)")
+                kolom_tampil += [
                     "Affiliate (%)",
                     "Biaya Affiliate (Rp)",
                     "Retur (Pcs)",
@@ -2028,27 +2373,29 @@ with tab_laporan:
                     "Margin (%)",
                 ]
 
+                fmt_tabel = {
+                    "Terjual": "{:,.0f}",
+                    "Omzet (Rp)": "Rp {:,.0f}",
+                    "Total HPP (Rp)": "Rp {:,.0f}",
+                    "Iklan (%)": "{:.2f}%",
+                    "Biaya Iklan (Rp)": "Rp {:,.0f}",
+                    "Proteksi ROAS (Rp)": "Rp {:,.0f}",
+                    "Affiliate (%)": "{:.2f}%",
+                    "Biaya Affiliate (Rp)": "Rp {:,.0f}",
+                    "Retur (Pcs)": "{:,.0f}",
+                    "Biaya Retur (Rp)": "Rp {:,.0f}",
+                    "Biaya Admin (Rp)": "Rp {:,.0f}",
+                    "Biaya GOX (Rp)": "Rp {:,.0f}",
+                    "Biaya Proses (Rp)": "Rp {:,.0f}",
+                    "Pajak Shopee (Rp)": "Rp {:,.0f}",
+                    "Profit Bersih (Rp)": "Rp {:,.0f}",
+                    "Margin (%)": "{:.1f}%",
+                }
+                fmt_tabel_aktif = {k: v for k, v in fmt_tabel.items() if k in kolom_tampil}
+
                 tabel_styled = (
                     hasil[kolom_tampil]
-                    .style.format(
-                        {
-                            "Terjual": "{:,.0f}",
-                            "Omzet (Rp)": "Rp {:,.0f}",
-                            "Total HPP (Rp)": "Rp {:,.0f}",
-                            "Iklan (%)": "{:.2f}%",
-                            "Biaya Iklan (Rp)": "Rp {:,.0f}",
-                            "Affiliate (%)": "{:.2f}%",
-                            "Biaya Affiliate (Rp)": "Rp {:,.0f}",
-                            "Retur (Pcs)": "{:,.0f}",
-                            "Biaya Retur (Rp)": "Rp {:,.0f}",
-                            "Biaya Admin (Rp)": "Rp {:,.0f}",
-                            "Biaya GOX (Rp)": "Rp {:,.0f}",
-                            "Biaya Proses (Rp)": "Rp {:,.0f}",
-                            "Pajak Shopee (Rp)": "Rp {:,.0f}",
-                            "Profit Bersih (Rp)": "Rp {:,.0f}",
-                            "Margin (%)": "{:.1f}%",
-                        }
-                    )
+                    .style.format(fmt_tabel_aktif)
                     .apply(warna_profit, subset=["Profit Bersih (Rp)", "Margin (%)"])
                 )
                 st.dataframe(tabel_styled, use_container_width=True, hide_index=True)
@@ -2059,7 +2406,7 @@ with tab_laporan:
                         ("Total Omzet (Rp)", total_omzet),
                         ("Total HPP (Rp)", total_hpp),
                         ("Total Biaya Iklan Kotor (Rp)", total_iklan_kotor),
-                        ("Pengurangan Proteksi ROAS (Rp)", -pengurangan_roas),
+                        ("Pengurangan Proteksi ROAS (Rp)", -total_proteksi_roas),
                         ("Total Biaya Iklan Bersih (Rp)", total_iklan_bersih),
                         ("Total Biaya Affiliate (Rp)", total_affiliate),
                         ("Total Biaya Retur (Rp)", total_retur),
@@ -2074,6 +2421,8 @@ with tab_laporan:
                 with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
                     df_ringkasan_kpi.to_excel(writer, index=False, sheet_name="Ringkasan_KPI")
                     hasil.to_excel(writer, index=False, sheet_name="Profit_Per_Variasi")
+                    if not df_roas_detail.empty:
+                        df_roas_detail.to_excel(writer, index=False, sheet_name="Detail_Proteksi_ROAS")
                     if not df_produk_aff.empty:
                         df_produk_aff.to_excel(writer, index=False, sheet_name="Produk_Kena_Affiliate")
                     if not df_iklan_boncos.empty:
