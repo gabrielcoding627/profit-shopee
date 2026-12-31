@@ -1,6 +1,7 @@
 import io
 import math
 import re
+from difflib import SequenceMatcher
 import streamlit as st
 import pandas as pd
 
@@ -123,7 +124,7 @@ st.markdown(
     </style>
     <div class="shopee-banner">
         <h1>Profit & Kalkulator Shopee Pro (All-in-One)</h1>
-        <p>Upload Laporan Pesanan + Iklan + Retur + Affiliate + Proteksi ROAS sekaligus, plus Kalkulator Harga Jual dalam 1 web.</p>
+        <p>Upload Laporan Pesanan + Iklan + Retur + Affiliate + Proteksi ROAS sekaligus (Auto-Gabung Judul & SKU Induk), plus Kalkulator Harga Jual dalam 1 web.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -131,10 +132,221 @@ st.markdown(
 
 
 # =========================================================
-# FUNGSI BANTUAN UMUM
+# FUNGSI BANTUAN UMUM & AUTO-GABUNG PRODUK
 # =========================================================
 def norm_text(s):
     return re.sub(r"\s+", " ", str(s).strip().lower())
+
+
+def clean_ad_name(s):
+    """Bersihkan akhiran nomor kurung siku bawaan Shopee Ads seperti [5], [2], [6]."""
+    txt = str(s).strip()
+    txt = re.sub(r"\s*\[\d+\]\s*$", "", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def extract_numbers(s):
+    return re.findall(r"\d+", str(s))
+
+
+def extract_word_tokens(s):
+    return set(re.findall(r"[a-z]{2,}", str(s).lower()))
+
+
+CONFLICT_PAIRS = [
+    ("panjang", "pendek"),
+    ("standar", "jumbo"),
+    ("std", "jumbo"),
+    ("dewasa", "anak"),
+    ("dewasa", "bayi"),
+    ("hitam", "putih"),
+    ("polos", "motif"),
+    ("daster", "legging"),
+    ("daster", "jogger"),
+    ("boxer", "legging"),
+]
+
+
+def is_same_edited_title(norm_a, norm_b):
+    """Deteksi aman apakah 2 judul adalah produk sama yang sempat diedit 1-2 kata."""
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+
+    # Pengaman 1: Angka (usia/ukuran/isi pack) harus sama persis
+    if extract_numbers(norm_a) != extract_numbers(norm_b):
+        return False
+
+    tok_a = extract_word_tokens(norm_a)
+    tok_b = extract_word_tokens(norm_b)
+    if min(len(tok_a), len(tok_b)) < 4:
+        return False
+
+    # Pengaman 2: Jangan gabung jika ada pasangan kata pembeda yang saling berlawanan
+    for w1, w2 in CONFLICT_PAIRS:
+        if (w1 in tok_a and w2 in tok_b and w1 not in tok_b and w2 not in tok_a) or (
+            w2 in tok_a and w1 in tok_b and w2 not in tok_b and w1 not in tok_a
+        ):
+            return False
+
+    diff = tok_a ^ tok_b
+    # Kasus 1: Salah satu judul adalah subset murni dari judul lain (hanya tambah/hapus 1-2 kata)
+    if (tok_a < tok_b or tok_b < tok_a) and len(diff) <= 2:
+        return True
+
+    # Kasus 2: Kemiripan karakter & kata sangat tinggi (typo / ubah 1-2 kata)
+    union = tok_a | tok_b
+    jaccard = len(tok_a & tok_b) / len(union) if union else 0.0
+    seq_ratio = SequenceMatcher(None, norm_a, norm_b).ratio()
+    if len(diff) <= 2 and jaccard >= 0.78 and seq_ratio >= 0.88:
+        return True
+
+    return False
+
+
+def gabungkan_produk_ganti_judul(data_df, kol_sku_induk=None):
+    """
+    Menggabungkan baris produk yang punya SKU Induk sama ATAU judul mirip (ganti 1-2 kata).
+    Mengembalikan:
+      - data_df yang kolom '_produk' dan '_pnorm' sudah disatukan
+      - norm_to_canon_norm: dict mapping judul lama (norm) -> judul utama (norm)
+      - merge_logs: list dict untuk ditampilkan di expander
+    """
+    df_out = data_df.copy()
+    df_out["_produk_asli"] = df_out["_produk"]
+    df_out["_pnorm_asli"] = df_out["_produk"].map(norm_text)
+
+    merge_logs = []
+    norm_to_canon_title = {}
+    sku_locked_norms = set()
+
+    # --- TAHAP 1: GABUNG BERDASARKAN SKU INDUK ---
+    if kol_sku_induk and kol_sku_induk in df_out.columns:
+        df_out["_sku_induk"] = (
+            df_out[kol_sku_induk]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .replace({"-": "", "nan": "", "None": "", "none": "", "0": ""})
+        )
+        valid_sku_df = df_out[df_out["_sku_induk"] != ""]
+        for sku_val, grp in valid_sku_df.groupby("_sku_induk"):
+            unique_titles = grp["_produk"].unique().tolist()
+            if len(unique_titles) > 1:
+                # Pilih judul utama: yang paling panjang (biasanya versi SEO terbaru), tie-breaker omzet tertinggi
+                title_stats = (
+                    grp.groupby("_produk")["_omzet"]
+                    .sum()
+                    .reset_index()
+                )
+                title_stats["_len"] = title_stats["_produk"].str.len()
+                canon_title = (
+                    title_stats.sort_values(["_len", "_omzet"], ascending=[False, False])
+                    .iloc[0]["_produk"]
+                )
+                for t in unique_titles:
+                    tn = norm_text(t)
+                    sku_locked_norms.add(tn)
+                    norm_to_canon_title[tn] = canon_title
+                    if tn != norm_text(canon_title):
+                        merge_logs.append(
+                            {
+                                "Judul Lama / Terpecah": t,
+                                "Digabung Ke Judul Utama": canon_title,
+                                "Alasan Gabung": f"SKU Induk sama ({sku_val})",
+                            }
+                        )
+    else:
+        df_out["_sku_induk"] = ""
+
+    # Terapkan hasil tahap 1 dulu
+    if norm_to_canon_title:
+        df_out["_produk"] = df_out["_pnorm_asli"].map(
+            lambda x: norm_to_canon_title.get(x, None)
+        ).fillna(df_out["_produk"])
+
+    # --- TAHAP 2: GABUNG JUDUL MIRIP (YANG SEMPAT EDIT 1-2 KATA) ---
+    # Urutkan kandidat judul dari yang paling panjang + omzet tertinggi agar judul terlengkap jadi judul utama
+    stats_t2 = (
+        df_out.groupby("_produk", as_index=False)
+        .agg(Omzet=("_omzet", "sum"), Sku=("_sku_induk", lambda s: next((x for x in s if x != ""), "")))
+    )
+    stats_t2["_norm"] = stats_t2["_produk"].map(norm_text)
+    stats_t2["_len"] = stats_t2["_produk"].str.len()
+    stats_t2 = stats_t2.sort_values(["_len", "Omzet"], ascending=[False, False]).reset_index(drop=True)
+
+    canon_list = []  # list of (canon_title, canon_norm, canon_sku)
+    t2_map = {}
+
+    for _, row in stats_t2.iterrows():
+        cur_title = row["_produk"]
+        cur_norm = row["_norm"]
+        cur_sku = row["Sku"]
+        matched_canon = None
+
+        for c_title, c_norm, c_sku in canon_list:
+            # Jika keduanya punya SKU Induk yang terisi dan BERBEDA, jangan digabung
+            if cur_sku and c_sku and cur_sku != c_sku:
+                continue
+            if is_same_edited_title(cur_norm, c_norm):
+                matched_canon = c_title
+                break
+
+        if matched_canon is not None:
+            t2_map[cur_norm] = matched_canon
+            if cur_norm != norm_text(matched_canon):
+                merge_logs.append(
+                    {
+                        "Judul Lama / Terpecah": cur_title,
+                        "Digabung Ke Judul Utama": matched_canon,
+                        "Alasan Gabung": "Judul mirip (beda 1-2 kata, angka sama)",
+                    }
+                )
+        else:
+            canon_list.append((cur_title, cur_norm, cur_sku))
+            t2_map[cur_norm] = cur_title
+
+    df_out["_pnorm_step1"] = df_out["_produk"].map(norm_text)
+    df_out["_produk"] = df_out["_pnorm_step1"].map(lambda x: t2_map.get(x, None)).fillna(df_out["_produk"])
+    df_out["_pnorm"] = df_out["_produk"].map(norm_text)
+
+    # Peta final dari SEMUA judul asli (sebelum gabung) -> judul utama (norm)
+    norm_to_canon_norm = dict(zip(df_out["_pnorm_asli"], df_out["_pnorm"]))
+    df_out.drop(columns=["_pnorm_step1"], inplace=True)
+
+    return df_out, norm_to_canon_norm, merge_logs
+
+
+def match_nama_iklan_ke_produk(ad_norm, ringkas_pnorms, norm_to_canon_norm=None):
+    """Mencocokkan satu nama iklan (sudah dibersihkan) ke satu produk terbaik di ringkas."""
+    if not ad_norm:
+        return None
+    # 1. Cocok langsung dengan judul utama
+    if ad_norm in ringkas_pnorms:
+        return ad_norm
+    # 2. Cocok dengan judul lama sebelum auto-gabung
+    if norm_to_canon_norm and ad_norm in norm_to_canon_norm:
+        c = norm_to_canon_norm[ad_norm]
+        if c in ringkas_pnorms:
+            return c
+    # 3. Cocok dengan judul yang hanya beda 1-2 kata (aman, angka wajib sama)
+    kandidat_edit = [p for p in ringkas_pnorms if is_same_edited_title(ad_norm, p)]
+    if len(kandidat_edit) == 1:
+        return kandidat_edit[0]
+    if len(kandidat_edit) > 1:
+        return max(kandidat_edit, key=lambda p: SequenceMatcher(None, ad_norm, p).ratio())
+    # 4. Prefix match ketat (khusus nama iklan yang terpotong ujungnya oleh Shopee >= 30 karakter)
+    if len(ad_norm) >= 30:
+        pref_hits = [
+            p for p in ringkas_pnorms
+            if (p.startswith(ad_norm) or (len(p) >= 30 and ad_norm.startswith(p)))
+        ]
+        if len(pref_hits) == 1:
+            return pref_hits[0]
+        if len(pref_hits) > 1:
+            return max(pref_hits, key=lambda p: SequenceMatcher(None, ad_norm, p).ratio())
+    return None
 
 
 def clean_single_number(v):
@@ -413,7 +625,6 @@ def baca_laporan_affiliate(uploaded_aff):
 
 
 def baca_laporan_proteksi_roas(uploaded_roas):
-    """Membaca file export Proteksi ROAS / Kompensasi Saldo Iklan Shopee (.csv/.xlsx) dan otomatis melewati baris info toko."""
     def is_header_roas(txt):
         has_val = any(
             k in txt
@@ -923,6 +1134,11 @@ with st.sidebar:
         "<h3 style='color:#EE4D2D; margin-top:0;'>Tampilan Laporan Profit</h3>",
         unsafe_allow_html=True,
     )
+    gabung_ganti_judul = st.checkbox(
+        "Gabungkan produk ganti judul / SKU Induk sama",
+        value=True,
+        help="Otomatis menggabungkan produk yang sempat diedit judulnya (misal tambah/hapus 1-2 kata) atau punya SKU Induk sama agar biaya iklan tidak menumpuk di satu baris.",
+    )
     pisah_variasi = st.checkbox(
         "Pisahkan per Variasi (STD, Jumbo, dll)",
         value=True,
@@ -964,7 +1180,7 @@ tab_laporan, tab_calc_satuan, tab_calc_massal = st.tabs(
 )
 
 # =========================================================
-# TAB 1: LAPORAN PROFIT SHOPEE (AUTO 5 FILE TERMASUK PROTEKSI ROAS)
+# TAB 1: LAPORAN PROFIT SHOPEE (AUTO 5 FILE + AUTO-GABUNG PRODUK)
 # =========================================================
 with tab_laporan:
     u1, u2 = st.columns(2)
@@ -1020,6 +1236,7 @@ with tab_laporan:
         def_order = cari_kolom(cols, ["No. Pesanan", "Order ID", "ID Pesanan"])
         def_status = cari_kolom(cols, ["Status Pesanan", "Order Status"])
         def_produk = cari_kolom(cols, ["Nama Produk", "Product Name"])
+        def_sku_induk = cari_kolom(cols, ["SKU Induk", "Parent SKU", "Kode Produk", "Product ID"])
         def_variasi = cari_kolom(cols, ["Nama Variasi", "Variation Name", "Variasi"])
         def_qty = cari_kolom(cols, ["Jumlah", "Quantity", "Qty"])
         def_omzet = cari_kolom(
@@ -1047,15 +1264,20 @@ with tab_laporan:
                 kolom_produk = c2.selectbox(
                     "Kolom Nama Produk:", cols, index=cols.index(def_produk)
                 )
+                opsi_sku = ["(Tidak ada / Auto deteksi judul saja)"] + cols
+                idx_sku = opsi_sku.index(def_sku_induk) if def_sku_induk in opsi_sku else 0
+                sel_sku = c1.selectbox("Kolom SKU Induk / Kode Produk:", opsi_sku, index=idx_sku)
+                kolom_sku_induk = None if sel_sku.startswith("(Tidak ada") else sel_sku
+
                 kolom_variasi = (
-                    c1.selectbox("Kolom Nama Variasi:", cols, index=cols.index(def_variasi))
+                    c2.selectbox("Kolom Nama Variasi:", cols, index=cols.index(def_variasi))
                     if def_variasi
                     else None
                 )
-                kolom_qty = c2.selectbox(
+                kolom_qty = c1.selectbox(
                     "Kolom Jumlah Terjual (Qty):", cols, index=cols.index(def_qty)
                 )
-                kolom_omzet = c1.selectbox(
+                kolom_omzet = c2.selectbox(
                     "Kolom Total Harga Produk / Omzet:", cols, index=cols.index(def_omzet)
                 )
                 filter_selesai = st.checkbox(
@@ -1080,7 +1302,6 @@ with tab_laporan:
                 data["_omzet"] = parse_rupiah(data[kolom_omzet])
                 data["_order"] = data[kolom_order].astype(str).str.strip()
                 data["_produk"] = data[kolom_produk].fillna("Tanpa Nama").astype(str).str.strip()
-                data["_pnorm"] = data["_produk"].map(norm_text)
 
                 total_qty_cek = data["_qty"].sum()
                 rata2_harga = (data["_omzet"].sum() / total_qty_cek) if total_qty_cek > 0 else 0
@@ -1096,6 +1317,41 @@ with tab_laporan:
 
                 if kali_seribu:
                     data["_omzet"] = data["_omzet"] * 1000.0
+
+                # --- AUTO-GABUNG PRODUK GANTI JUDUL / SKU INDUK SAMA ---
+                merge_logs = []
+                norm_to_canon_norm = {}
+                if gabung_ganti_judul:
+                    data, norm_to_canon_norm, merge_logs = gabungkan_produk_ganti_judul(
+                        data, kol_sku_induk=kolom_sku_induk
+                    )
+                else:
+                    data["_pnorm"] = data["_produk"].map(norm_text)
+                    data["_sku_induk"] = (
+                        data[kolom_sku_induk].fillna("").astype(str).str.strip()
+                        if kolom_sku_induk and kolom_sku_induk in data.columns
+                        else ""
+                    )
+                    norm_to_canon_norm = dict(zip(data["_pnorm"], data["_pnorm"]))
+
+                # Peta Kode Produk / SKU Induk -> _pnorm utama (untuk pencocokan iklan berbasis ID)
+                sku_to_pnorm = {}
+                for sku_v, p_n in zip(data["_sku_induk"], data["_pnorm"]):
+                    if sku_v and sku_v not in ("-", "0", "nan", "none"):
+                        sku_to_pnorm[sku_v] = p_n
+
+                if merge_logs:
+                    with st.expander(
+                        f"Auto-Gabung Produk: {len(merge_logs)} judul terpecah otomatis disatukan (Klik untuk lihat detail)"
+                    ):
+                        st.caption(
+                            "Produk dengan SKU Induk sama atau judul yang sempat diedit 1–2 kata sudah digabung otomatis supaya biaya iklan tidak menumpuk di satu baris."
+                        )
+                        st.dataframe(
+                            pd.DataFrame(merge_logs),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
                 jumlah_baris_per_order = data.groupby("_order")["_order"].transform("count")
                 data["_biaya_proses"] = biaya_proses / jumlah_baris_per_order
@@ -1140,7 +1396,9 @@ with tab_laporan:
                 ringkas["Retur (Pcs)"] = 0.0
                 ringkas["Biaya Retur (Rp)"] = 0.0
 
-                # --- MUAT MASTER HPP ---
+                ringkas_pnorms_set = set(ringkas["Nama Produk"].map(norm_text).unique())
+
+                # --- MUAT MASTER HPP (SUPPORT JUDUL LAMA & BARU) ---
                 if file_hpp is not None:
                     try:
                         if file_hpp.name.lower().endswith(".csv"):
@@ -1162,23 +1420,35 @@ with tab_laporan:
                         )
 
                         if col_p and col_h:
-                            df_hpp["_p"] = df_hpp[col_p].fillna("").astype(str).map(norm_text)
+                            df_hpp["_p_raw"] = df_hpp[col_p].fillna("").astype(str).map(norm_text)
+                            df_hpp["_p"] = df_hpp["_p_raw"].map(
+                                lambda x: norm_to_canon_norm.get(x, x)
+                            )
                             df_hpp["_h"] = parse_rupiah(df_hpp[col_h])
                             df_hpp["_i"] = parse_rupiah(df_hpp[col_i]) if col_i else 0.0
                             df_hpp["_a"] = parse_rupiah(df_hpp[col_a]) if col_a else 0.0
                             pakai_aff_master = bool(col_a and (df_hpp["_a"] > 0).any())
 
+                            # Prioritaskan nilai HPP > 0 jika ada 2 judul lama & baru di Master HPP
+                            df_hpp_sorted = df_hpp.sort_values("_h", ascending=True)
+
                             if pakai_variasi and col_v:
-                                df_hpp["_v"] = (
-                                    df_hpp[col_v]
+                                df_hpp_sorted["_v"] = (
+                                    df_hpp_sorted[col_v]
                                     .fillna("-")
                                     .astype(str)
                                     .map(norm_text)
                                     .replace({"": "-", "nan": "-"})
                                 )
-                                map_hpp = dict(zip(zip(df_hpp["_p"], df_hpp["_v"]), df_hpp["_h"]))
-                                map_iklan = dict(zip(zip(df_hpp["_p"], df_hpp["_v"]), df_hpp["_i"]))
-                                map_aff = dict(zip(zip(df_hpp["_p"], df_hpp["_v"]), df_hpp["_a"]))
+                                map_hpp = dict(
+                                    zip(zip(df_hpp_sorted["_p"], df_hpp_sorted["_v"]), df_hpp_sorted["_h"])
+                                )
+                                map_iklan = dict(
+                                    zip(zip(df_hpp_sorted["_p"], df_hpp_sorted["_v"]), df_hpp_sorted["_i"])
+                                )
+                                map_aff = dict(
+                                    zip(zip(df_hpp_sorted["_p"], df_hpp_sorted["_v"]), df_hpp_sorted["_a"])
+                                )
                                 kunci = list(
                                     zip(
                                         ringkas["Nama Produk"].map(norm_text),
@@ -1192,9 +1462,9 @@ with tab_laporan:
                                         map_aff.get(k, float(persen_affiliate)) for k in kunci
                                     ]
                             else:
-                                map_hpp = dict(zip(df_hpp["_p"], df_hpp["_h"]))
-                                map_iklan = dict(zip(df_hpp["_p"], df_hpp["_i"]))
-                                map_aff = dict(zip(df_hpp["_p"], df_hpp["_a"]))
+                                map_hpp = dict(zip(df_hpp_sorted["_p"], df_hpp_sorted["_h"]))
+                                map_iklan = dict(zip(df_hpp_sorted["_p"], df_hpp_sorted["_i"]))
+                                map_aff = dict(zip(df_hpp_sorted["_p"], df_hpp_sorted["_a"]))
                                 ringkas["HPP / Pcs (Rp)"] = (
                                     ringkas["Nama Produk"].map(norm_text).map(map_hpp).fillna(0.0)
                                 )
@@ -1212,7 +1482,7 @@ with tab_laporan:
                     except Exception as e:
                         st.error(f"Gagal membaca Master HPP: {e}")
 
-                # --- BACA & COCOKKAN LAPORAN IKLAN SHOPEE ---
+                # --- BACA & COCOKKAN LAPORAN IKLAN SHOPEE (BERSIH [5] + MATCH PRESISI) ---
                 total_iklan_boncos = 0.0
                 df_iklan_boncos = pd.DataFrame()
                 iklan_otomatis_aktif = False
@@ -1224,6 +1494,7 @@ with tab_laporan:
                         def_ads_nama = cari_kolom(
                             ads_cols, ["Nama Iklan", "Nama Produk", "Product Name", "Ad Name"]
                         )
+                        def_ads_kode = cari_kolom(ads_cols, ["Kode Produk", "Product ID", "SKU Induk"])
                         def_ads_biaya = cari_kolom_biaya_iklan(ads_cols)
 
                         if not def_ads_nama or not def_ads_biaya:
@@ -1243,11 +1514,18 @@ with tab_laporan:
                                     index=ads_cols.index(def_ads_biaya),
                                 )
 
-                            ads_clean = df_ads[[kol_ads_nama, kol_ads_biaya]].copy()
+                            ads_clean = df_ads.copy()
                             ads_clean["_nama_asli"] = (
                                 ads_clean[kol_ads_nama].fillna("").astype(str).str.strip()
                             )
-                            ads_clean["_norm"] = ads_clean["_nama_asli"].map(norm_text)
+                            ads_clean["_norm"] = ads_clean["_nama_asli"].map(
+                                lambda x: norm_text(clean_ad_name(x))
+                            )
+                            ads_clean["_kode"] = (
+                                ads_clean[def_ads_kode].fillna("").astype(str).str.strip()
+                                if def_ads_kode
+                                else ""
+                            )
                             ads_clean["_biaya"] = parse_rupiah(ads_clean[kol_ads_biaya])
 
                             ads_clean = ads_clean[
@@ -1258,28 +1536,49 @@ with tab_laporan:
 
                             ads_grouped = (
                                 ads_clean.groupby("_norm", as_index=False)
-                                .agg(Nama_Iklan=("_nama_asli", "first"), Biaya_Rp=("_biaya", "sum"))
+                                .agg(
+                                    Nama_Iklan=("_nama_asli", "first"),
+                                    Kode=("_kode", "first"),
+                                    Biaya_Rp=("_biaya", "sum"),
+                                )
                             )
-                            ads_map = dict(zip(ads_grouped["_norm"], ads_grouped["Biaya_Rp"]))
+
+                            produk_biaya_map = {}
+                            unmatched_ad_rows = []
+                            jml_iklan_cocok = 0
+
+                            for _, arow in ads_grouped.iterrows():
+                                a_norm = arow["_norm"]
+                                a_kode = arow["Kode"]
+                                a_biaya = arow["Biaya_Rp"]
+
+                                target_pnorm = None
+                                if a_kode and a_kode in sku_to_pnorm:
+                                    cand = sku_to_pnorm[a_kode]
+                                    if cand in ringkas_pnorms_set:
+                                        target_pnorm = cand
+                                if target_pnorm is None:
+                                    target_pnorm = match_nama_iklan_ke_produk(
+                                        a_norm, ringkas_pnorms_set, norm_to_canon_norm
+                                    )
+
+                                if target_pnorm is not None:
+                                    produk_biaya_map[target_pnorm] = (
+                                        produk_biaya_map.get(target_pnorm, 0.0) + a_biaya
+                                    )
+                                    jml_iklan_cocok += 1
+                                else:
+                                    unmatched_ad_rows.append(
+                                        {
+                                            "Nama Iklan (0 Penjualan / Nama Beda)": arow["Nama_Iklan"],
+                                            "Biaya Iklan (Rp)": a_biaya,
+                                        }
+                                    )
 
                             ringkas["_pnorm"] = ringkas["Nama Produk"].map(norm_text)
                             omzet_per_produk = ringkas.groupby("_pnorm")["Omzet (Rp)"].transform("sum")
-
-                            matched_keys = set()
-                            produk_biaya_map = {}
-
-                            for pnorm in ringkas["_pnorm"].unique():
-                                if pnorm in ads_map:
-                                    produk_biaya_map[pnorm] = ads_map[pnorm]
-                                    matched_keys.add(pnorm)
-                                else:
-                                    for akey, abiy in ads_map.items():
-                                        if akey not in matched_keys and len(akey) >= 15 and len(pnorm) >= 15:
-                                            if akey.startswith(pnorm[:25]) or pnorm.startswith(akey[:25]):
-                                                produk_biaya_map[pnorm] = produk_biaya_map.get(pnorm, 0.0) + abiy
-                                                matched_keys.add(akey)
-
                             biaya_iklan_per_produk = ringkas["_pnorm"].map(produk_biaya_map).fillna(0.0)
+
                             persen_iklan_auto = []
                             for idx in range(len(ringkas)):
                                 omz_prod = omzet_per_produk.iloc[idx]
@@ -1293,13 +1592,12 @@ with tab_laporan:
                             ringkas.drop(columns=["_pnorm"], inplace=True)
                             iklan_otomatis_aktif = True
 
-                            df_iklan_boncos = ads_grouped[~ads_grouped["_norm"].isin(matched_keys)][
-                                ["Nama_Iklan", "Biaya_Rp"]
-                            ].rename(columns={"Nama_Iklan": "Nama Iklan (0 Penjualan / Nama Beda)", "Biaya_Rp": "Biaya Iklan (Rp)"})
-                            total_iklan_boncos = df_iklan_boncos["Biaya Iklan (Rp)"].sum()
+                            if unmatched_ad_rows:
+                                df_iklan_boncos = pd.DataFrame(unmatched_ad_rows)
+                                total_iklan_boncos = df_iklan_boncos["Biaya Iklan (Rp)"].sum()
 
                             st.success(
-                                f"Laporan Iklan terbaca! {len(matched_keys)} produk cocok otomatis "
+                                f"Laporan Iklan terbaca! {jml_iklan_cocok} iklan cocok otomatis ke produk "
                                 f"(Total biaya iklan kotor di file: Rp {ads_grouped['Biaya_Rp'].sum():,.0f})."
                             )
                     except Exception as e:
@@ -1320,6 +1618,7 @@ with tab_laporan:
                             roas_cols,
                             ["Nama Iklan", "Nama Produk", "Product Name", "Ad Name", "Judul Produk"],
                         )
+                        def_roas_kode = cari_kolom(roas_cols, ["Kode Produk", "Product ID", "SKU Induk"])
                         def_roas_status = cari_kolom(
                             roas_cols,
                             ["Status", "Status Kompensasi", "Status Klaim", "Status Pengembalian"],
@@ -1382,8 +1681,6 @@ with tab_laporan:
                                 kol_roas_tipe = None if sel_roas_tipe.startswith("(Jangan") else sel_roas_tipe
 
                             roas_clean = df_roas_raw.copy()
-
-                            # Buang baris ringkasan 'Total' dari kolom pertama / kolom nama
                             first_col = roas_cols[0]
                             roas_clean = roas_clean[
                                 ~roas_clean[first_col]
@@ -1393,7 +1690,6 @@ with tab_laporan:
                                 .isin(["total", "ringkasan", "keseluruhan", "jumlah"])
                             ].copy()
 
-                            # Jika file berupa riwayat transaksi campuran, filter baris khusus Proteksi ROAS / Kompensasi
                             if kol_roas_tipe:
                                 tp_low = roas_clean[kol_roas_tipe].fillna("").astype(str).str.lower()
                                 mask_roas_tp = tp_low.str.contains(
@@ -1402,7 +1698,6 @@ with tab_laporan:
                                 if mask_roas_tp.any():
                                     roas_clean = roas_clean[mask_roas_tp].copy()
 
-                            # Filter buang status yang gagal / ditolak / tidak memenuhi syarat
                             if kol_roas_status:
                                 st_low = roas_clean[kol_roas_status].fillna("").astype(str).str.lower()
                                 roas_clean = roas_clean[
@@ -1423,7 +1718,6 @@ with tab_laporan:
                                 total_roas_file = roas_clean["_roas_rp"].sum()
                                 roas_otomatis_aktif = True
 
-                                # Simpan detail rapi untuk ditampilkan di expander & export Excel
                                 detail_cols = [c for c in [kol_roas_nama, kol_roas_tipe, kol_roas_status] if c]
                                 df_roas_detail = roas_clean[detail_cols + ["_roas_rp"]].rename(
                                     columns={"_roas_rp": "Kompensasi Proteksi ROAS (Rp)"}
@@ -1433,7 +1727,14 @@ with tab_laporan:
                                     roas_clean["_nama_asli"] = (
                                         roas_clean[kol_roas_nama].fillna("").astype(str).str.strip()
                                     )
-                                    roas_clean["_norm"] = roas_clean["_nama_asli"].map(norm_text)
+                                    roas_clean["_norm"] = roas_clean["_nama_asli"].map(
+                                        lambda x: norm_text(clean_ad_name(x))
+                                    )
+                                    roas_clean["_kode"] = (
+                                        roas_clean[def_roas_kode].fillna("").astype(str).str.strip()
+                                        if def_roas_kode
+                                        else ""
+                                    )
                                     roas_clean_valid = roas_clean[
                                         (roas_clean["_norm"] != "")
                                         & (~roas_clean["_norm"].isin(["total", "ringkasan", "keseluruhan", "jumlah", "-", "nan"]))
@@ -1441,26 +1742,30 @@ with tab_laporan:
 
                                     roas_grouped = roas_clean_valid.groupby("_norm", as_index=False).agg(
                                         Nama_Iklan=("_nama_asli", "first"),
+                                        Kode=("_kode", "first"),
                                         Kompensasi_Rp=("_roas_rp", "sum"),
                                     )
-                                    roas_map = dict(zip(roas_grouped["_norm"], roas_grouped["Kompensasi_Rp"]))
+
+                                    prod_roas_map = {}
+                                    jml_roas_cocok = 0
+                                    for _, rrow in roas_grouped.iterrows():
+                                        target_p = None
+                                        if rrow["Kode"] and rrow["Kode"] in sku_to_pnorm:
+                                            cand = sku_to_pnorm[rrow["Kode"]]
+                                            if cand in ringkas_pnorms_set:
+                                                target_p = cand
+                                        if target_p is None:
+                                            target_p = match_nama_iklan_ke_produk(
+                                                rrow["_norm"], ringkas_pnorms_set, norm_to_canon_norm
+                                            )
+                                        if target_p is not None:
+                                            prod_roas_map[target_p] = (
+                                                prod_roas_map.get(target_p, 0.0) + rrow["Kompensasi_Rp"]
+                                            )
+                                            jml_roas_cocok += 1
 
                                     ringkas["_pnorm"] = ringkas["Nama Produk"].map(norm_text)
                                     omzet_per_produk_r = ringkas.groupby("_pnorm")["Omzet (Rp)"].transform("sum")
-
-                                    matched_roas_keys = set()
-                                    prod_roas_map = {}
-
-                                    for pnorm in ringkas["_pnorm"].unique():
-                                        if pnorm in roas_map:
-                                            prod_roas_map[pnorm] = roas_map[pnorm]
-                                            matched_roas_keys.add(pnorm)
-                                        else:
-                                            for rkey, rval in roas_map.items():
-                                                if rkey not in matched_roas_keys and len(rkey) >= 15 and len(pnorm) >= 15:
-                                                    if rkey.startswith(pnorm[:25]) or pnorm.startswith(rkey[:25]):
-                                                        prod_roas_map[pnorm] = prod_roas_map.get(pnorm, 0.0) + rval
-                                                        matched_roas_keys.add(rkey)
 
                                     roas_per_row = []
                                     for i in range(len(ringkas)):
@@ -1476,16 +1781,14 @@ with tab_laporan:
                                     ringkas["Proteksi ROAS (Rp)"] = roas_per_row
                                     ringkas.drop(columns=["_pnorm"], inplace=True)
 
-                                    # Sisa kompensasi dari produk yang 0 penjualan / tidak ada di file selesai tetap dihitung di total!
                                     roas_matched_sum = sum(roas_per_row)
                                     total_roas_tambahan = max(0.0, total_roas_file - roas_matched_sum)
 
                                     st.success(
                                         f"File Proteksi ROAS terbaca! Total kompensasi: **Rp {total_roas_file:,.0f}** "
-                                        f"({len(matched_roas_keys)} produk cocok per baris, sisanya otomatis mengurangi Total Biaya Iklan)."
+                                        f"({jml_roas_cocok} iklan cocok per produk, sisanya otomatis mengurangi Total Biaya Iklan)."
                                     )
                                 else:
-                                    # File tidak punya nama produk -> langsung potong Total Biaya Iklan & tambah Total Profit
                                     total_roas_tambahan = float(total_roas_file)
                                     st.success(
                                         f"File Proteksi ROAS terbaca! Total kompensasi: **Rp {total_roas_file:,.0f}** "
@@ -1494,7 +1797,7 @@ with tab_laporan:
                     except Exception as e:
                         st.error(f"Gagal membaca file Proteksi ROAS: {e}")
 
-                # --- BACA & COCOKKAN LAPORAN RETUR ---
+                # --- BACA & COCOKKAN LAPORAN RETUR (SUPPORT JUDUL LAMA & BARU) ---
                 total_retur_tanpa_penjualan = 0.0
                 df_retur_tanpa_penjualan = pd.DataFrame()
                 retur_otomatis_aktif = False
@@ -1580,11 +1883,14 @@ with tab_laporan:
                             ret_clean["_nama_asli"] = (
                                 ret_clean[kol_ret_produk].fillna("").astype(str).str.strip()
                             )
-                            ret_clean["_pnorm"] = ret_clean["_nama_asli"].map(norm_text)
+                            ret_clean["_pnorm_raw"] = ret_clean["_nama_asli"].map(norm_text)
                             ret_clean = ret_clean[
-                                (ret_clean["_pnorm"] != "")
-                                & (~ret_clean["_pnorm"].isin(["total", "jumlah", "-", "nan"]))
+                                (ret_clean["_pnorm_raw"] != "")
+                                & (~ret_clean["_pnorm_raw"].isin(["total", "jumlah", "-", "nan"]))
                             ].copy()
+                            ret_clean["_pnorm"] = ret_clean["_pnorm_raw"].map(
+                                lambda x: match_nama_iklan_ke_produk(x, ringkas_pnorms_set, norm_to_canon_norm) or x
+                            )
 
                             if kol_ret_variasi:
                                 ret_clean["_var_asli"] = (
@@ -1818,10 +2124,13 @@ with tab_laporan:
                                 aff_clean["_nama_aff"] = (
                                     aff_clean[kol_aff_produk].fillna("").astype(str).str.strip()
                                 )
-                                aff_clean["_pnorm_aff"] = aff_clean["_nama_aff"].map(norm_text)
+                                aff_clean["_pnorm_aff_raw"] = aff_clean["_nama_aff"].map(norm_text)
                                 aff_clean = aff_clean[
-                                    ~aff_clean["_pnorm_aff"].isin(["", "total", "ringkasan", "jumlah", "-", "nan"])
+                                    ~aff_clean["_pnorm_aff_raw"].isin(["", "total", "ringkasan", "jumlah", "-", "nan"])
                                 ].copy()
+                                aff_clean["_pnorm_aff"] = aff_clean["_pnorm_aff_raw"].map(
+                                    lambda x: match_nama_iklan_ke_produk(x, ringkas_pnorms_set, norm_to_canon_norm) or x
+                                )
 
                             order_set_selesai = set(data["_order"].unique())
                             pakai_match_order = bool(
@@ -1904,24 +2213,21 @@ with tab_laporan:
                                 aff_grouped = aff_clean.groupby("_pnorm_aff", as_index=False).agg(
                                     Nama_Produk=("_nama_aff", "first"), Komisi_Rp=("_komisi", "sum")
                                 )
-                                aff_map = dict(zip(aff_grouped["_pnorm_aff"], aff_grouped["Komisi_Rp"]))
+                                prod_aff_map = {}
+                                for _, arow in aff_grouped.iterrows():
+                                    t_p = arow["_pnorm_aff"]
+                                    if t_p in ringkas_pnorms_set:
+                                        prod_aff_map[t_p] = prod_aff_map.get(t_p, 0.0) + arow["Komisi_Rp"]
+                                    else:
+                                        unmatched_aff_rows.append(
+                                            {
+                                                "No. Pesanan / Produk (Di Luar File Selesai)": arow["Nama_Produk"],
+                                                "Biaya Affiliate (Rp)": arow["Komisi_Rp"],
+                                            }
+                                        )
 
                                 ringkas["_pnorm"] = ringkas["Nama Produk"].map(norm_text)
                                 omzet_per_produk = ringkas.groupby("_pnorm")["Omzet (Rp)"].transform("sum")
-                                matched_aff_keys = set()
-                                prod_aff_map = {}
-
-                                for pnorm in ringkas["_pnorm"].unique():
-                                    if pnorm in aff_map:
-                                        prod_aff_map[pnorm] = aff_map[pnorm]
-                                        matched_aff_keys.add(pnorm)
-                                    else:
-                                        for akey, akom in aff_map.items():
-                                            if akey not in matched_aff_keys and len(akey) >= 15 and len(pnorm) >= 15:
-                                                if akey.startswith(pnorm[:25]) or pnorm.startswith(akey[:25]):
-                                                    prod_aff_map[pnorm] = prod_aff_map.get(pnorm, 0.0) + akom
-                                                    matched_aff_keys.add(akey)
-
                                 for i in range(len(ringkas)):
                                     pnorm = ringkas.loc[i, "_pnorm"]
                                     b_prod = prod_aff_map.get(pnorm, 0.0)
@@ -1931,15 +2237,6 @@ with tab_laporan:
                                         biaya_aff_per_row_ringkas[i] = b_prod * (omz_row / omz_tot)
 
                                 ringkas.drop(columns=["_pnorm"], inplace=True)
-
-                                unmatched_df = aff_grouped[~aff_grouped["_pnorm_aff"].isin(matched_aff_keys)]
-                                for _, urow in unmatched_df.iterrows():
-                                    unmatched_aff_rows.append(
-                                        {
-                                            "No. Pesanan / Produk (Di Luar File Selesai)": urow["Nama_Produk"],
-                                            "Biaya Affiliate (Rp)": urow["Komisi_Rp"],
-                                        }
-                                    )
                                 metode_aff = "Nama Produk"
                             else:
                                 metode_aff = "Tidak ada No. Pesanan yang cocok"
@@ -2031,7 +2328,7 @@ with tab_laporan:
                     f"_{uploaded_retur.name if uploaded_retur else 'noretur'}"
                     f"_{uploaded_aff.name if uploaded_aff else 'noaff'}"
                     f"_{uploaded_roas.name if uploaded_roas else 'noroas'}"
-                    f"_{pakai_variasi}_{kali_seribu}_{biaya_retur_default}_{persen_affiliate}"
+                    f"_{gabung_ganti_judul}_{pakai_variasi}_{kali_seribu}_{biaya_retur_default}_{persen_affiliate}"
                 )
                 edited = st.data_editor(
                     ringkas[kolom_edit],
@@ -2421,6 +2718,8 @@ with tab_laporan:
                 with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
                     df_ringkasan_kpi.to_excel(writer, index=False, sheet_name="Ringkasan_KPI")
                     hasil.to_excel(writer, index=False, sheet_name="Profit_Per_Variasi")
+                    if merge_logs:
+                        pd.DataFrame(merge_logs).to_excel(writer, index=False, sheet_name="Log_Gabung_Judul")
                     if not df_roas_detail.empty:
                         df_roas_detail.to_excel(writer, index=False, sheet_name="Detail_Proteksi_ROAS")
                     if not df_produk_aff.empty:
@@ -3114,10 +3413,9 @@ with tab_calc_massal:
                         val = map_k_p[p_key]
                     else:
                         for kp_exist, kh_exist in map_k_p.items():
-                            if len(kp_exist) >= 12 and len(p_key) >= 12:
-                                if kp_exist.startswith(p_key[:20]) or p_key.startswith(kp_exist[:20]):
-                                    val = kh_exist
-                                    break
+                            if is_same_edited_title(p_key, kp_exist):
+                                val = kh_exist
+                                break
                     if val is not None and val > 0:
                         komp_matched.append(round(val, 0))
                         jml_cocok += 1
